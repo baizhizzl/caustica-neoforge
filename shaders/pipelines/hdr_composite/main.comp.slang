@@ -65,6 +65,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
             || (pc.mode == GUI_BLEND_MULTIPLY && all(ui.rgb == float3(1.0)))
             || (pc.mode == GUI_BLEND_INVERT && all(ui.rgb == float3(0.0)))
             || ((pc.mode == GUI_BLEND_ADD || pc.mode == GUI_BLEND_MAX) && all(ui.rgb == float3(0.0)))) {
+        // The frame-generation UI image is reused, so unchanged pixels must overwrite stale UI too.
+        resolvedUiImage[pix] = resolveGuiUi(worldPq, worldPq, ui.a, coverage);
         return;
     }
     float3 worldNits2020 = float3(pqDecode(worldPq.x), pqDecode(worldPq.y), pqDecode(worldPq.z));
