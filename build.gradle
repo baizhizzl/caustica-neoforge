@@ -275,18 +275,11 @@ if (providers.gradleProperty("ngxPlatforms").isPresent()) {
                       }
                   }]]
     }
-    def bundleNgxNatives = tasks.register("bundleNgxNatives", Sync) {
-        group = "build"
-        description = "Bundle explicitly selected NGX shim and DLSS native libraries."
-        inputs.property("selectedPlatforms", selected)
-        inputs.property("shimConfig", shimConfig)
-        inputs.property("vendorConfig", vendorConfig)
-        inputsByPlatform.each { name, nativeInputs ->
-            from(nativeInputs.shim) { into("caustica/natives/${name}") }
-            nativeInputs.vendor.each { tree -> from(tree) { into("caustica/natives/${name}") } }
-        }
-        into(nativeGenRoot)
-        doFirst {
+    def verifyNgxNatives = tasks.register("verifyNgxNatives") {
+        group = "verification"
+        description = "Verify all explicitly selected NGX shim and DLSS native libraries exist."
+        outputs.upToDateWhen { false }
+        doLast {
             def missing = []
             inputsByPlatform.each { name, nativeInputs ->
                 if (!nativeInputs.shim.isFile()) missing.add("${name} shim: ${nativeInputs.shim}")
@@ -296,6 +289,19 @@ if (providers.gradleProperty("ngxPlatforms").isPresent()) {
             }
             if (!missing.empty) throw new GradleException("Missing NGX inputs:\n - " + missing.join("\n - "))
         }
+    }
+    def bundleNgxNatives = tasks.register("bundleNgxNatives", Sync) {
+        group = "build"
+        description = "Bundle explicitly selected NGX shim and DLSS native libraries."
+        dependsOn(verifyNgxNatives)
+        inputs.property("selectedPlatforms", selected)
+        inputs.property("shimConfig", shimConfig)
+        inputs.property("vendorConfig", vendorConfig)
+        inputsByPlatform.each { name, nativeInputs ->
+            from(nativeInputs.shim) { into("caustica/natives/${name}") }
+            nativeInputs.vendor.each { tree -> from(tree) { into("caustica/natives/${name}") } }
+        }
+        into(nativeGenRoot)
     }
     sourceSets.main.resources.srcDir(files(nativeGenRoot).builtBy(bundleNgxNatives))
     def checkedInNatives = file("src/main/resources/caustica/natives").toPath().toAbsolutePath().normalize()

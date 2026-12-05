@@ -77,7 +77,10 @@ static bool featureValidLocked(const DlssFeature* f) {
     if (!f || !f->handle || !f->params) {
         return false;
     }
-    if (!f->ownsParams && (f->generation != g_initGeneration || !g_capabilityParams)) {
+    if (g_device == VK_NULL_HANDLE || f->generation != g_initGeneration) {
+        return false;
+    }
+    if (!f->ownsParams && !g_capabilityParams) {
         return false;
     }
     return true;
@@ -131,21 +134,31 @@ NGX_SHIM_EXPORT int ngxshim_required_extensions(int wantDevice, char* outBuf, in
 
     unsigned int count = wantDevice ? deviceCount : instanceCount;
     const char** exts = wantDevice ? deviceExts : instanceExts;
+    if (count > 0 && !exts) {
+        NGX_LOG("required_extensions: null extension array for count=%u", count);
+        return -1;
+    }
     if (!outBuf || bufLen <= 0) {
         return (int) count;
     }
 
     int pos = 0;
     unsigned int written = 0;
-    for (unsigned int i = 0; i < count && exts; i++) {
-        int n = (int) std::strlen(exts[i]);
-        if (pos + n + 1 >= bufLen) {
+    for (unsigned int i = 0; i < count; i++) {
+        if (!exts[i]) {
+            outBuf[pos] = 0;
+            NGX_LOG("required_extensions: null extension name at %u/%u", i, count);
+            return -1;
+        }
+        size_t n = std::strlen(exts[i]);
+        size_t remaining = static_cast<size_t>(bufLen - pos);
+        if (n >= remaining - 1) {
             outBuf[pos] = 0;
             NGX_LOG("required_extensions: buffer truncated at %u/%u bytesWritten=%d", written, count, pos);
             return -1;
         }
         std::memcpy(outBuf + pos, exts[i], n);
-        pos += n;
+        pos += static_cast<int>(n);
         outBuf[pos++] = '\n';
         written++;
     }
@@ -164,6 +177,12 @@ NGX_SHIM_EXPORT int ngxshim_init(unsigned long long appId, const wchar_t* dataPa
     NGX_LOG("init: enter appId=%llu dataPath=%p instance=%p physicalDevice=%p device=%p getInstanceProcAddr=%p getDeviceProcAddr=%p featureDllPath=%p",
             appId, (void*) dataPath, (void*) instance, (void*) physicalDevice, (void*) device,
             getInstanceProcAddr, getDeviceProcAddr, (void*) featureDllPath);
+    if (device == VK_NULL_HANDLE || g_device != VK_NULL_HANDLE || g_capabilityParams != nullptr) {
+        g_lastResult = (int) NVSDK_NGX_Result_FAIL_InvalidParameter;
+        NGX_LOG("init: rejected (device=%p g_device=%p g_capabilityParams=%p)",
+                (void*) device, (void*) g_device, (void*) g_capabilityParams);
+        return g_lastResult;
+    }
     g_device = device;
 
     NVSDK_NGX_FeatureCommonInfo info;
@@ -255,6 +274,14 @@ NGX_SHIM_EXPORT void* ngxshim_create_dlss(VkCommandBuffer cmd,
     std::lock_guard<std::mutex> lock(g_mutex);
     NGX_LOG("create_dlss: enter cmd=%p render=%ux%u display=%ux%u quality=%d featureFlags=0x%x renderPreset=%d",
             (void*) cmd, renderWidth, renderHeight, displayWidth, displayHeight, quality, featureFlags, renderPreset);
+    if (g_device == VK_NULL_HANDLE) {
+        g_lastResult = (int) NVSDK_NGX_Result_FAIL_NotInitialized;
+        return nullptr;
+    }
+    if (renderPreset < 0) {
+        g_lastResult = (int) NVSDK_NGX_Result_FAIL_InvalidParameter;
+        return nullptr;
+    }
     NVSDK_NGX_Parameter* params = nullptr;
     NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_AllocateParameters(&params);
     g_lastResult = (int) r;
@@ -625,7 +652,7 @@ NGX_SHIM_EXPORT void* ngxshim_create_dlssg(VkCommandBuffer cmd,
 NGX_SHIM_EXPORT void ngxshim_set_dlssg_jitter(void* feature, float jitterX, float jitterY) {
     std::lock_guard<std::mutex> lock(g_mutex);
     DlssFeature* f = (DlssFeature*) feature;
-    if (!f) {
+    if (!featureValidLocked(f)) {
         return;
     }
     f->jitterX = jitterX;
@@ -634,10 +661,11 @@ NGX_SHIM_EXPORT void ngxshim_set_dlssg_jitter(void* feature, float jitterX, floa
 
 // Records a DLSS Frame Generation evaluation: generate one interpolated frame (index multiFrameIndex of
 // multiFrameCount) into outputInterp from the final backbuffer + hardware depth + motion vectors. Optional
-// resources (hudless, ui, outputReal) are skipped when their view handle is 0. Matrices are 16-float
-// row-major (NGX left-multiply convention) and MUST be jitter-free; pass null to leave a matrix zeroed.
-// depthInverted/colorBuffersHDR/cameraMotionIncluded/reset are 0/1 flags. Each call generates ONE frame;
-// the caller presents generated frame(s) then the real frame with its own pacing.
+// resources (hudless, ui, outputReal) are skipped when their view handle is 0. mvecScaleX/Y normalize
+// motion vectors into [-1, 1] UV space (1.0f / mvecDepthWidth, 1.0f / mvecDepthHeight for pixel-space MVs).
+// Matrices are 16-float row-major (NGX left-multiply convention) and MUST be jitter-free; pass null to leave
+// a matrix zeroed. depthInverted/colorBuffersHDR/cameraMotionIncluded/reset are 0/1 flags. Each call generates
+// ONE frame; the caller presents generated frame(s) then the real frame with its own pacing.
 NGX_SHIM_EXPORT int ngxshim_evaluate_dlssg(VkCommandBuffer cmd, void* feature,
                                            VkImageView backbufferView, VkImage backbufferImage, int backbufferFormat,
                                            VkImageView depthView, VkImage depthImage, int depthFormat,
@@ -710,13 +738,19 @@ NGX_SHIM_EXPORT void ngxshim_release(void* feature) {
     if (!f) {
         return;
     }
-    if (f->handle) {
-        NGX_LOG("release: releasing handle=%p", (void*) f->handle);
-        NVSDK_NGX_VULKAN_ReleaseFeature(f->handle);
-    }
-    if (f->params && f->ownsParams) {
-        NGX_LOG("release: destroying owned params=%p", (void*) f->params);
-        NVSDK_NGX_VULKAN_DestroyParameters(f->params);
+    bool liveGeneration = g_device != VK_NULL_HANDLE && f->generation == g_initGeneration;
+    if (liveGeneration) {
+        if (f->handle) {
+            NGX_LOG("release: releasing handle=%p", (void*) f->handle);
+            NVSDK_NGX_VULKAN_ReleaseFeature(f->handle);
+        }
+        if (f->params && f->ownsParams) {
+            NGX_LOG("release: destroying owned params=%p", (void*) f->params);
+            NVSDK_NGX_VULKAN_DestroyParameters(f->params);
+        }
+    } else {
+        NGX_LOG("release: skipping NGX teardown for stale feature generation=%llu current=%llu g_device=%p",
+                (unsigned long long) f->generation, (unsigned long long) g_initGeneration, (void*) g_device);
     }
     std::free(f);
     NGX_LOG("release: exit");
@@ -725,13 +759,17 @@ NGX_SHIM_EXPORT void ngxshim_release(void* feature) {
 NGX_SHIM_EXPORT void ngxshim_shutdown(VkDevice device) {
     std::lock_guard<std::mutex> lock(g_mutex);
     NGX_LOG("shutdown: enter device=%p g_device=%p g_capabilityParams=%p", (void*) device, (void*) g_device, (void*) g_capabilityParams);
+    if (g_device == VK_NULL_HANDLE && !g_capabilityParams) {
+        NGX_LOG("shutdown: already shut down, skipping");
+        return;
+    }
     g_initGeneration++;
     if (g_capabilityParams) {
         NVSDK_NGX_VULKAN_DestroyParameters(g_capabilityParams);
         g_capabilityParams = nullptr;
     }
     VkDevice target = device ? device : g_device;
-    if (target != VK_NULL_HANDLE) {
+    if (g_device != VK_NULL_HANDLE && target != VK_NULL_HANDLE) {
         NVSDK_NGX_VULKAN_Shutdown1(target);
     }
     g_device = VK_NULL_HANDLE;

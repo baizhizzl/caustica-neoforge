@@ -8,6 +8,7 @@ import dev.comfyfluffy.caustica.CausticaMod;
 import dev.comfyfluffy.caustica.mixin.GpuDeviceAccessor;
 
 import net.neoforged.fml.ModList;
+import net.neoforged.fml.jarcontents.JarContents;
 import net.neoforged.fml.loading.FMLPaths;
 
 import org.lwjgl.system.MemoryStack;
@@ -17,6 +18,7 @@ import org.lwjgl.vulkan.VkInstance;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
@@ -34,6 +36,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 /**
@@ -84,8 +87,8 @@ public final class NgxRuntime {
     }
 
     /** The shared library once {@link #acquire} has succeeded, else {@code null}. */
-    public NgxLibrary library() {
-        return lib;
+    public synchronized NgxLibrary library() {
+        return initialized ? lib : null;
     }
 
     /**
@@ -136,7 +139,7 @@ public final class NgxRuntime {
             }
         }
 
-        lib = NgxLibrary.load(shim);
+        NgxLibrary loaded = NgxLibrary.load(shim);
 
         Path dataPath = FMLPaths.GAMEDIR.get().resolve("caustica-ngx");
         try {
@@ -152,14 +155,15 @@ public final class NgxRuntime {
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 gdpa = VK10.vkGetInstanceProcAddr(instance, stack.ASCII("vkGetDeviceProcAddr"));
             }
-            int rc = lib.init(0L, wideString(arena, dataPath.toString()),
+            int rc = loaded.init(0L, wideString(arena, dataPath.toString()),
                     instance.address(), device.vkDevice().getPhysicalDevice().address(), device.vkDevice().address(),
                     gipa, gdpa, wideString(arena, nativesDir == null ? "" : nativesDir.toString()));
             if (ngxFailed(rc)) {
                 throw new IllegalStateException("ngxshim_init failed: 0x" + Integer.toHexString(rc)
-                        + " last=0x" + Integer.toHexString(lib.lastResult()));
+                        + " last=0x" + Integer.toHexString(loaded.lastResult()));
             }
         }
+        lib = loaded;
         CausticaMod.LOGGER.info("NGX initialized (shim {})", shim);
     }
 
@@ -244,27 +248,37 @@ public final class NgxRuntime {
     }
 
     private static List<String> bundledFeatureLibraryNames() {
-        List<String> names = new ArrayList<>();
-        // Enumerate this mod's SecureJar content roots so versioned native filenames are resolved
-        // from the same resources that provide the bundled shim in development and packaged runs.
         var modFile = ModList.get().getModFileById(CausticaMod.MOD_ID);
-        if (modFile != null) {
-            String nativeDir = "caustica/natives/" + PLATFORM_NATIVES.platformDir();
-            for (Path root : modFile.getFile().getContents().getContentRoots()) {
-                Path dir = root.resolve(nativeDir);
-                if (!Files.isDirectory(dir)) {
-                    continue;
-                }
-                try (Stream<Path> files = Files.list(dir)) {
-                    files.map(path -> path.getFileName().toString())
-                            .filter(PLATFORM_NATIVES::isFeatureLibrary)
-                            .forEach(names::add);
-                } catch (IOException e) {
-                    CausticaMod.LOGGER.warn("Could not list bundled NGX natives in {}", dir, e);
-                }
-            }
+        if (modFile == null) {
+            return List.of();
         }
-        return names;
+        return bundledFeatureLibraryNames(modFile.getFile().getContents(),
+                PLATFORM_NATIVES.platformDir(), PLATFORM_NATIVES::isFeatureLibrary);
+    }
+
+    /**
+     * Enumerate direct child feature-library filenames under {@code caustica/natives/<platformDir>}
+     * via {@link JarContents#visitContent}, which works for both packaged mod JARs and dev folders.
+     */
+    static List<String> bundledFeatureLibraryNames(JarContents contents, String platformDir,
+                                                   Predicate<String> isFeatureLibrary) {
+        String nativeDir = "caustica/natives/" + platformDir;
+        String prefix = nativeDir + "/";
+        Set<String> names = new LinkedHashSet<>();
+        try {
+            contents.visitContent(nativeDir, (relativePath, resource) -> {
+                if (!relativePath.startsWith(prefix)) {
+                    return;
+                }
+                String fileName = relativePath.substring(prefix.length());
+                if (fileName.indexOf('/') < 0 && isFeatureLibrary.test(fileName)) {
+                    names.add(fileName);
+                }
+            });
+        } catch (UncheckedIOException e) {
+            CausticaMod.LOGGER.warn("Could not list bundled NGX natives in {}", nativeDir, e);
+        }
+        return new ArrayList<>(names);
     }
 
     private static List<String> missingFeatureLibraries(Path dir) {

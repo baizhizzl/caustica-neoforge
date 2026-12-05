@@ -1,5 +1,7 @@
 package dev.comfyfluffy.caustica.ngx;
 
+import dev.comfyfluffy.caustica.CausticaMod;
+
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -8,6 +10,7 @@ import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * FFM bindings for the NGX DLSS shim ({@code ngxshim.dll}).
@@ -38,6 +41,7 @@ public final class NgxLibrary {
 	private final MethodHandle release;
 	private final MethodHandle shutdown;
 	private final MethodHandle lastResult;
+	private final AtomicBoolean warnedMissingDlssgJitter = new AtomicBoolean();
 
 	private NgxLibrary(SymbolLookup lookup) {
 		// int ngxshim_required_extensions(int wantDevice, char* outBuf, int bufLen)
@@ -325,6 +329,9 @@ public final class NgxLibrary {
 
 	public void setDlssgJitter(MemorySegment feature, float jitterX, float jitterY) {
 		if (setDlssgJitter == null) {
+			if (warnedMissingDlssgJitter.compareAndSet(false, true)) {
+				CausticaMod.LOGGER.warn("Loaded NGX shim is missing ngxshim_set_dlssg_jitter; DLSS-FG jitter offset will remain zero");
+			}
 			return;
 		}
 		try {

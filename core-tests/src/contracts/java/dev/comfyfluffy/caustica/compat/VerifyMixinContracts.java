@@ -31,6 +31,9 @@ public final class VerifyMixinContracts {
     private static final String WRAP_OPERATION = "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;";
     private static final String WRAP_METHOD = "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;";
     private static final String MODIFY_EXPR = "Lcom/llamalad7/mixinextras/injector/ModifyExpressionValue;";
+    private static final String CALLBACK_INFO = "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;";
+    private static final String CALLBACK_INFO_RETURNABLE = "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;";
+    private static final String OPERATION = "Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;";
     private static final Map<String, ClassNode> CLASSES = new HashMap<>();
     private static final List<String> ERRORS = new ArrayList<>();
     private static int checks;
@@ -38,6 +41,9 @@ public final class VerifyMixinContracts {
     private VerifyMixinContracts() {}
 
     public static void main(String[] args) throws IOException {
+        CLASSES.clear();
+        ERRORS.clear();
+        checks = 0;
         String json = Files.readString(Path.of(args[0]));
         require(!Pattern.compile("\"mixins\"\\s*:").matcher(json).find(),
                 "Client-only mod must not declare common \"mixins\" in caustica.mixins.json");
@@ -63,6 +69,22 @@ public final class VerifyMixinContracts {
             throw new IllegalStateException(ERRORS.size() + " mixin contract violations");
         }
         System.out.println("Verified " + checks + " bytecode contracts across " + count + " client mixins.");
+    }
+
+    static List<String> auditInMemory(ClassNode mixin, Map<String, ClassNode> classes) throws IOException {
+        CLASSES.clear();
+        CLASSES.putAll(classes);
+        CLASSES.put(mixin.name, mixin);
+        ERRORS.clear();
+        checks = 0;
+        try {
+            audit(mixin.name);
+            return List.copyOf(ERRORS);
+        } finally {
+            CLASSES.clear();
+            ERRORS.clear();
+            checks = 0;
+        }
     }
 
     private static void audit(String name) throws IOException {
@@ -127,13 +149,8 @@ public final class VerifyMixinContracts {
                                     || injection.desc.equals(MODIFY_EXPR)) {
                                 auditInjectorModifier(context, injection, handler, method);
                             }
-                            Object atValue = value(injection, "at", null);
-                            if (atValue instanceof AnnotationNode at) {
+                            for (AnnotationNode at : atNodes(injection)) {
                                 auditAt(context, method, at);
-                            } else if (atValue instanceof List<?> ats) {
-                                for (Object at : ats) {
-                                    auditAt(context, method, (AnnotationNode) at);
-                                }
                             }
                         }
                     }
@@ -143,15 +160,25 @@ public final class VerifyMixinContracts {
     }
 
     private static void auditCallback(String context, MethodNode handler, MethodNode target) {
+        require(Type.getReturnType(handler.desc).equals(Type.VOID_TYPE),
+                context + ": @Inject handler must return void");
         Type[] arguments = Type.getArgumentTypes(handler.desc);
         int callback = -1;
         for (int i = 0; i < arguments.length; i++) {
-            if (arguments[i].getDescriptor().startsWith("Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo")) {
+            String desc = arguments[i].getDescriptor();
+            if (desc.equals(CALLBACK_INFO) || desc.equals(CALLBACK_INFO_RETURNABLE)) {
                 callback = i;
                 break;
             }
         }
         require(callback >= 0, context + ": no callback argument");
+        if (callback >= 0) {
+            String expectedCallback = Type.getReturnType(target.desc).equals(Type.VOID_TYPE)
+                    ? CALLBACK_INFO : CALLBACK_INFO_RETURNABLE;
+            require(arguments[callback].getDescriptor().equals(expectedCallback),
+                    context + ": expected " + expectedCallback + " for " + target.name + target.desc
+                            + " but got " + arguments[callback].getDescriptor());
+        }
         Type[] targetArguments = Type.getArgumentTypes(target.desc);
         if (callback > 0) {
             require(callback == targetArguments.length, context + ": callback arguments do not match " + target.name + target.desc);
@@ -171,8 +198,7 @@ public final class VerifyMixinContracts {
             require(arguments[i].equals(targetArguments[i]),
                     context + ": @WrapMethod argument " + i + " must be " + targetArguments[i]);
         }
-        require(arguments.length > 0 && arguments[arguments.length - 1].getDescriptor()
-                        .equals("Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;"),
+        require(arguments.length > 0 && arguments[arguments.length - 1].getDescriptor().equals(OPERATION),
                 context + ": @WrapMethod final argument must be Operation");
         require(Type.getReturnType(handler.desc).equals(Type.getReturnType(target.desc)),
                 context + ": @WrapMethod return type must match target");
@@ -186,14 +212,43 @@ public final class VerifyMixinContracts {
             MethodNode handler,
             MethodNode target
     ) {
+        if ((target.access & Opcodes.ACC_STATIC) != 0) {
+            require((handler.access & Opcodes.ACC_STATIC) != 0,
+                    context + ": injector into static target method must be static");
+        }
         Type returnType = Type.getReturnType(handler.desc);
         Type[] args = Type.getArgumentTypes(handler.desc);
+        List<AnnotationNode> ats = atNodes(injection);
         if (injection.desc.equals(MODIFY_ARG)) {
             require(args.length >= 1, context + ": @ModifyArg handler must accept the modified argument");
             require(!returnType.equals(Type.VOID_TYPE), context + ": @ModifyArg handler must return modified value");
             if (args.length == 1) {
                 require(args[0].equals(returnType),
                         context + ": @ModifyArg single argument " + args[0] + " must match return " + returnType);
+            }
+            int index = value(injection, "index", -1);
+            for (AnnotationNode at : ats) {
+                String kind = value(at, "value", "");
+                if (!("INVOKE".equals(kind) || "INVOKE_STRING".equals(kind))) {
+                    continue;
+                }
+                Type[] invokedArgs = invokeArgumentTypes(value(at, "target", ""));
+                if (invokedArgs == null) {
+                    continue;
+                }
+                if (index >= 0) {
+                    require(index < invokedArgs.length && invokedArgs[index].equals(returnType),
+                            context + ": @ModifyArg index " + index + " does not match " + returnType);
+                } else {
+                    boolean found = false;
+                    for (Type invokedArg : invokedArgs) {
+                        if (invokedArg.equals(returnType)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    require(found, context + ": @ModifyArg type " + returnType + " not present in target call");
+                }
             }
         } else if (injection.desc.equals(MODIFY_ARGS)) {
             require(returnType.equals(Type.VOID_TYPE), context + ": @ModifyArgs handler must return void");
@@ -202,31 +257,144 @@ public final class VerifyMixinContracts {
         } else if (injection.desc.equals(MODIFY_EXPR)) {
             require(args.length >= 1 && !returnType.equals(Type.VOID_TYPE) && args[0].equals(returnType),
                     context + ": @ModifyExpressionValue first argument must match non-void return type");
+            for (AnnotationNode at : ats) {
+                String kind = value(at, "value", "");
+                String selector = value(at, "target", "");
+                if ("INVOKE".equals(kind) || "INVOKE_STRING".equals(kind)) {
+                    Type invokedReturn = invokeReturnType(selector);
+                    if (invokedReturn != null) {
+                        require(returnType.equals(invokedReturn),
+                                context + ": @ModifyExpressionValue type " + returnType + " does not match " + invokedReturn);
+                    }
+                } else if ("FIELD".equals(kind)) {
+                    Type fieldType = fieldDescriptorType(selector);
+                    if (fieldType != null) {
+                        require(returnType.equals(fieldType),
+                                context + ": @ModifyExpressionValue type " + returnType + " does not match field " + fieldType);
+                    }
+                }
+            }
         } else if (injection.desc.equals(WRAP_OPERATION)) {
-            boolean hasOperation = false;
-            for (Type arg : args) {
-                if (arg.getDescriptor().equals("Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;")) {
-                    hasOperation = true;
+            int operationIndex = -1;
+            for (int i = 0; i < args.length; i++) {
+                if (args[i].getDescriptor().equals(OPERATION)) {
+                    operationIndex = i;
                     break;
                 }
             }
-            require(hasOperation, context + ": @WrapOperation handler must accept Operation");
-        } else if (injection.desc.equals(REDIRECT)) {
-            Object atValue = value(injection, "at", null);
-            if (atValue instanceof AnnotationNode at && "INVOKE".equals(value(at, "value", ""))) {
+            require(operationIndex >= 0, context + ": @WrapOperation handler must accept Operation");
+            for (AnnotationNode at : ats) {
+                String kind = value(at, "value", "");
                 String selector = value(at, "target", "");
-                int lparen = selector.indexOf('(');
-                if (lparen > 0) {
-                    Type invokedReturn = Type.getReturnType(selector.substring(lparen));
+                if (!("INVOKE".equals(kind) || "INVOKE_STRING".equals(kind))) {
+                    continue;
+                }
+                Type invokedReturn = invokeReturnType(selector);
+                if (invokedReturn != null) {
+                    require(returnType.equals(invokedReturn),
+                            context + ": @WrapOperation return " + returnType + " does not match " + invokedReturn);
+                }
+                MethodInsnNode invoke = findInvokeInsn(target, selector);
+                if (invoke != null && operationIndex >= 0) {
+                    Type[] invokedArgs = Type.getArgumentTypes(invoke.desc);
+                    boolean hasReceiver = invoke.getOpcode() != Opcodes.INVOKESTATIC;
+                    int offset = hasReceiver ? 1 : 0;
+                    int expectedCount = offset + invokedArgs.length;
+                    require(operationIndex == expectedCount,
+                            context + ": @WrapOperation expects " + expectedCount + " arguments before Operation, got " + operationIndex);
+                    if (operationIndex == expectedCount) {
+                        if (hasReceiver) {
+                            require(args[0].getSort() == Type.OBJECT || args[0].getSort() == Type.ARRAY,
+                                    context + ": @WrapOperation receiver argument must be reference type for " + invoke.owner);
+                        }
+                        for (int i = 0; i < invokedArgs.length; i++) {
+                            require(args[offset + i].equals(invokedArgs[i]),
+                                    context + ": @WrapOperation argument " + (offset + i) + " must be " + invokedArgs[i]);
+                        }
+                    }
+                }
+            }
+        } else if (injection.desc.equals(REDIRECT)) {
+            for (AnnotationNode at : ats) {
+                String kind = value(at, "value", "");
+                String selector = value(at, "target", "");
+                if (!("INVOKE".equals(kind) || "INVOKE_STRING".equals(kind))) {
+                    continue;
+                }
+                Type invokedReturn = invokeReturnType(selector);
+                if (invokedReturn != null) {
                     require(returnType.equals(invokedReturn),
                             context + ": @Redirect return " + returnType + " does not match " + invokedReturn);
                 }
-            }
-            if ((target.access & Opcodes.ACC_STATIC) != 0) {
-                require((handler.access & Opcodes.ACC_STATIC) != 0,
-                        context + ": @Redirect into static target method must be static");
+                MethodInsnNode invoke = findInvokeInsn(target, selector);
+                if (invoke != null) {
+                    Type[] invokedArgs = Type.getArgumentTypes(invoke.desc);
+                    boolean hasReceiver = invoke.getOpcode() != Opcodes.INVOKESTATIC;
+                    int offset = hasReceiver ? 1 : 0;
+                    int requiredPrefix = offset + invokedArgs.length;
+                    require(args.length >= requiredPrefix,
+                            context + ": @Redirect expects at least " + requiredPrefix + " arguments for " + selector);
+                    if (args.length >= requiredPrefix) {
+                        if (hasReceiver) {
+                            require(args[0].getSort() == Type.OBJECT || args[0].getSort() == Type.ARRAY,
+                                    context + ": @Redirect receiver argument must be reference type for " + invoke.owner);
+                        }
+                        for (int i = 0; i < invokedArgs.length; i++) {
+                            require(args[offset + i].equals(invokedArgs[i]),
+                                    context + ": @Redirect argument " + (offset + i) + " must be " + invokedArgs[i]);
+                        }
+                    }
+                }
             }
         }
+    }
+
+    private static List<AnnotationNode> atNodes(AnnotationNode injection) {
+        Object atValue = value(injection, "at", null);
+        if (atValue instanceof AnnotationNode at) {
+            return List.of(at);
+        }
+        if (atValue instanceof List<?> ats) {
+            List<AnnotationNode> result = new ArrayList<>(ats.size());
+            for (Object at : ats) {
+                if (at instanceof AnnotationNode node) {
+                    result.add(node);
+                }
+            }
+            return result;
+        }
+        return List.of();
+    }
+
+    private static Type invokeReturnType(String selector) {
+        int lparen = selector.indexOf('(');
+        return lparen > 0 ? Type.getReturnType(selector.substring(lparen)) : null;
+    }
+
+    private static Type[] invokeArgumentTypes(String selector) {
+        int lparen = selector.indexOf('(');
+        return lparen > 0 ? Type.getArgumentTypes(selector.substring(lparen)) : null;
+    }
+
+    private static Type fieldDescriptorType(String selector) {
+        int colon = selector.indexOf(':');
+        return colon > 0 && colon + 1 < selector.length() ? Type.getType(selector.substring(colon + 1)) : null;
+    }
+
+    private static MethodInsnNode findInvokeInsn(MethodNode method, String selector) {
+        int separator = selector.indexOf(';');
+        if (!selector.startsWith("L") || separator <= 0) {
+            return null;
+        }
+        String owner = selector.substring(1, separator);
+        String member = selector.substring(separator + 1);
+        for (var instruction : method.instructions) {
+            if (instruction instanceof MethodInsnNode invoke && invoke.owner.equals(owner)
+                    && (invoke.name + invoke.desc).equals(member)) {
+                return invoke;
+            }
+        }
+        return null;
     }
 
     private static String inferAccessorTarget(String methodName) {
@@ -254,7 +422,9 @@ public final class VerifyMixinContracts {
     private static void auditAt(String context, MethodNode method, AnnotationNode at) {
         String kind = value(at, "value", "");
         String selector = value(at, "target", "");
-        if (!(kind.equals("INVOKE") || kind.equals("INVOKE_STRING") || kind.equals("FIELD"))) {
+        boolean isInvoke = kind.equals("INVOKE") || kind.equals("INVOKE_STRING");
+        boolean isField = kind.equals("FIELD");
+        if (!isInvoke && !isField) {
             return;
         }
         int separator = selector.indexOf(';');
@@ -264,19 +434,22 @@ public final class VerifyMixinContracts {
         }
         String owner = selector.substring(1, separator);
         String member = selector.substring(separator + 1);
+        int requiredOpcode = isField ? value(at, "opcode", 0) : 0;
         int matches = 0;
         for (var instruction : method.instructions) {
-            if (instruction instanceof MethodInsnNode invoke && invoke.owner.equals(owner)
+            if (isInvoke && instruction instanceof MethodInsnNode invoke && invoke.owner.equals(owner)
                     && (invoke.name + invoke.desc).equals(member)) {
                 matches++;
-            } else if (instruction instanceof FieldInsnNode field && field.owner.equals(owner)
-                    && (field.name + ":" + field.desc).equals(member)) {
+            } else if (isField && instruction instanceof FieldInsnNode field && field.owner.equals(owner)
+                    && (field.name + ":" + field.desc).equals(member)
+                    && (requiredOpcode == 0 || field.getOpcode() == requiredOpcode)) {
                 matches++;
             }
         }
         int ordinal = value(at, "ordinal", -1);
         require(matches > Math.max(ordinal, 0), context + ": absent injection point " + selector
-                + " (ordinal " + ordinal + ") in " + method.name + method.desc);
+                + " (ordinal " + ordinal + (requiredOpcode != 0 ? ", opcode " + requiredOpcode : "")
+                + ") in " + method.name + method.desc);
     }
 
     private static List<MethodNode> findMethods(ClassNode target, String selector, boolean includeSuper) throws IOException {
