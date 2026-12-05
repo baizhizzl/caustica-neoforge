@@ -27,24 +27,41 @@ import net.neoforged.neoforge.client.event.RegisterDebugEntriesEvent;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.common.NeoForge;
-import net.neoforged.neoforge.event.GameShuttingDownEvent;
 
 @Mod(value = CausticaMod.MOD_ID, dist = Dist.CLIENT)
 public final class CausticaClient {
     private static boolean rtInitDone;
+    private static volatile boolean shuttingDown;
 
     public CausticaClient(IEventBus modBus) {
         CausticaMod.LOGGER.info("Caustica client initialized");
         modBus.addListener((RegisterDebugEntriesEvent event) ->
                 event.register(RtExposureDebugEntry.ID, new RtExposureDebugEntry()));
         NeoForge.EVENT_BUS.addListener(CausticaClient::onClientTick);
-        NeoForge.EVENT_BUS.addListener(CausticaClient::onGameShuttingDown);
+    }
+
+    public static boolean isShuttingDown() {
+        return shuttingDown;
+    }
+
+    /**
+     * Releases all RT, overlay, NGX, and swapchain-adjacent Vulkan resources at {@code Minecraft.close()}
+     * before Minecraft destroys the window surface and Vulkan device, latching shutdown so no later tick or
+     * render path can recreate RT state.
+     */
+    public static void shutdownOnClose() {
+        shuttingDown = true;
+        shutdownRt();
     }
 
     private static void onClientTick(ClientTickEvent.Pre event) {
+		if (shuttingDown) {
+			return;
+		}
 		if (!VanillaRenderController.rtRuntimeWorkRequested() || !RtDeviceBringup.isRtReady()
 				|| RtComposite.INSTANCE.hasFailed()) {
-			if (CausticaConfig.Rt.Hdr.swapchainPqActive()) {
+			if (CausticaConfig.Rt.Hdr.swapchainPqActive()
+					&& !CausticaConfig.Rt.Hdr.swapchainPqForcedFallback()) {
 				Minecraft minecraft = Minecraft.getInstance();
 				if (minecraft != null) {
 					minecraft.invalidateSurfaceConfiguration();
@@ -83,10 +100,6 @@ public final class CausticaClient {
 				}
 			}
 		}
-    }
-
-    private static void onGameShuttingDown(GameShuttingDownEvent event) {
-        shutdownRt();
     }
 
 	private static void shutdownRt() {

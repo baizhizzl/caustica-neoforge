@@ -94,7 +94,17 @@ public final class CausticaConfig {
         for (RuntimeSetting<?> setting : SETTINGS) {
             setting.writeToFile(FILE);
         }
-        FILE.save();
+        saveConfig(FILE, CONFIG_PATH);
+    }
+
+    static boolean saveConfig(CommentedFileConfig config, Path path) {
+        try {
+            config.save();
+            return true;
+        } catch (RuntimeException e) {
+            LOGGER.warn("Failed to save Caustica config {}: {}", path, e.toString());
+            return false;
+        }
     }
 
     private static void writeComments() {
@@ -188,6 +198,29 @@ public final class CausticaConfig {
         return null;
     }
 
+    static Integer readInt(CommentedConfig config, String tomlPath) {
+        Number raw = readNumber(config, tomlPath);
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof Byte || raw instanceof Short || raw instanceof Integer || raw instanceof Long) {
+            long value = raw.longValue();
+            return (int) Math.clamp(value, Integer.MIN_VALUE, Integer.MAX_VALUE);
+        }
+        double value = raw.doubleValue();
+        if (!Double.isFinite(value) || Math.rint(value) != value) {
+            LOGGER.warn("Ignoring non-integer number for config key '{}' ({}): using default", tomlPath, raw);
+            return null;
+        }
+        if (value >= Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        if (value <= Integer.MIN_VALUE) {
+            return Integer.MIN_VALUE;
+        }
+        return (int) value;
+    }
+
     static String readString(CommentedConfig config, String tomlPath) {
         if (!config.contains(tomlPath)) {
             return null;
@@ -207,6 +240,10 @@ public final class CausticaConfig {
 
     private static Number fileNumber(String tomlPath) {
         return readNumber(FILE, tomlPath);
+    }
+
+    private static Integer fileInt(String tomlPath) {
+        return readInt(FILE, tomlPath);
     }
 
     private static String fileString(String tomlPath) {
@@ -343,8 +380,8 @@ public final class CausticaConfig {
 
         @Override
         public void reloadFromSystemProperties() {
-            Number fromFile = fileNumber(tomlPath);
-            int base = fromFile != null ? sanitize.applyAsInt(fromFile.intValue()) : defaultValue;
+            Integer fromFile = fileInt(tomlPath);
+            int base = fromFile != null ? sanitize.applyAsInt(fromFile) : defaultValue;
             this.persistedValue = base;
             String prop = System.getProperty(key);
             if (prop != null) {
@@ -585,7 +622,8 @@ public final class CausticaConfig {
                     bool("caustica.rt.tlasCache", "composite.tlas-cache", true);
             public static final BooleanSetting TLAS_UPDATE =
                     bool("caustica.rt.tlasUpdate", "composite.tlas-update", true);
-            public static final IntSetting DEBUG_VIEW = intValue("caustica.rt.debugView", "composite.debug-view", 0);
+            public static final IntSetting DEBUG_VIEW =
+                    clampedInt("caustica.rt.debugView", "composite.debug-view", 0, 0, 9);
             public static final IntSetting SPP = intAtLeast("caustica.rt.spp", "composite.spp", 1, 1);
             public static final IntSetting MAX_BOUNCES =
                     clampedInt("caustica.rt.maxBounces", "composite.max-bounces", 4, 2, 8);
@@ -1005,6 +1043,7 @@ public final class CausticaConfig {
             // while the swapchain is native SDR, so enabling HDR can recreate it in PQ.
             private static volatile boolean SWAPCHAIN_PQ_AVAILABLE = false;
             private static volatile boolean SWAPCHAIN_PQ_ACTIVE = false;
+            private static volatile boolean SWAPCHAIN_PQ_FORCED_FALLBACK = false;
 
             private Hdr() {
             }
@@ -1015,6 +1054,10 @@ public final class CausticaConfig {
 
             public static void setSwapchainPqActive(boolean active) {
                 SWAPCHAIN_PQ_ACTIVE = active;
+            }
+
+            public static void setSwapchainPqForcedFallback(boolean forcedFallback) {
+                SWAPCHAIN_PQ_FORCED_FALLBACK = forcedFallback;
             }
 
             /**
@@ -1028,6 +1071,14 @@ public final class CausticaConfig {
             /** Whether the currently configured swapchain is HDR10/PQ rather than native SDR. */
             public static boolean swapchainPqActive() {
                 return SWAPCHAIN_PQ_ACTIVE;
+            }
+
+            /**
+             * Whether the current PQ swapchain was retained only because no compatible native SDR format
+             * could be selected during {@code configure()}, preventing tick-side reconfiguration loops.
+             */
+            public static boolean swapchainPqForcedFallback() {
+                return SWAPCHAIN_PQ_FORCED_FALLBACK;
             }
 
             /**
@@ -1064,10 +1115,6 @@ public final class CausticaConfig {
 
     private static OptionalStringSetting optionalString(String key, String tomlPath) {
         return new OptionalStringSetting(key, tomlPath);
-    }
-
-    private static IntSetting intValue(String key, String tomlPath, int fallback) {
-        return new IntSetting(key, tomlPath, fallback, v -> v);
     }
 
     private static IntSetting intAtLeast(String key, String tomlPath, int fallback, int min) {

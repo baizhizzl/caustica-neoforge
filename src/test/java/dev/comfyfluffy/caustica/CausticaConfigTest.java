@@ -1,10 +1,17 @@
 package dev.comfyfluffy.caustica;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import com.electronwill.nightconfig.core.CommentedConfig;
+import com.electronwill.nightconfig.core.file.CommentedFileConfig;
+import com.electronwill.nightconfig.toml.TomlFormat;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class CausticaConfigTest {
@@ -234,6 +241,52 @@ final class CausticaConfigTest {
             }
             debugView.reloadFromSystemProperties();
             debugView.set(prevValue);
+        }
+    }
+
+    @Test
+    void outOfRangeTomlIntegersSaturateInsteadOfWrappingAndNonIntegersFallback() {
+        var config = CommentedConfig.inMemory();
+        config.set("high", 3_000_000_000L);
+        config.set("low", -3_000_000_000L);
+        config.set("exactDouble", 42.0);
+        config.set("fractional", 2.5);
+        config.set("nan", Double.NaN);
+        config.set("inf", Double.POSITIVE_INFINITY);
+
+        assertEquals(Integer.MAX_VALUE, CausticaConfig.readInt(config, "high"));
+        assertEquals(Integer.MIN_VALUE, CausticaConfig.readInt(config, "low"));
+        assertEquals(42, CausticaConfig.readInt(config, "exactDouble"));
+        assertNull(CausticaConfig.readInt(config, "fractional"));
+        assertNull(CausticaConfig.readInt(config, "nan"));
+        assertNull(CausticaConfig.readInt(config, "inf"));
+    }
+
+    @Test
+    void debugViewClampsToValidRange() {
+        var debugView = CausticaConfig.Rt.Composite.DEBUG_VIEW;
+        int prevValue = debugView.value();
+        try {
+            debugView.set(-5);
+            assertEquals(0, debugView.value());
+            debugView.set(9);
+            assertEquals(9, debugView.value());
+            debugView.set(99);
+            assertEquals(9, debugView.value());
+        } finally {
+            debugView.set(prevValue);
+        }
+    }
+
+    @Test
+    void saveConfigHandlesWriteFailureWithoutThrowing(@TempDir Path tempDir) throws Exception {
+        Path unwritableTarget = tempDir.resolve("config-as-dir");
+        Files.createDirectory(unwritableTarget);
+        try (CommentedFileConfig fileConfig = CommentedFileConfig.builder(unwritableTarget, TomlFormat.instance())
+                .sync()
+                .build()) {
+            fileConfig.set("enabled", true);
+            assertFalse(CausticaConfig.saveConfig(fileConfig, unwritableTarget));
         }
     }
 }

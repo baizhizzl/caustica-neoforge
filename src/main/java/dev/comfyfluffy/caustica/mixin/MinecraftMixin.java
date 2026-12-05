@@ -3,8 +3,8 @@ package dev.comfyfluffy.caustica.mixin;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 
+import dev.comfyfluffy.caustica.client.CausticaClient;
 import dev.comfyfluffy.caustica.rt.RtReflex;
-import dev.comfyfluffy.caustica.rt.RtUiOverlay;
 
 import net.minecraft.client.Minecraft;
 
@@ -14,23 +14,23 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * The Reflex per-frame sleep call must run at the very start of the frame, before input
- * sampling/simulation. {@link Minecraft#runTick} is Minecraft's per-loop-iteration entry point (called once
- * per {@code while (running)} iteration in {@link Minecraft#run()}, right after
- * {@code RenderSystem.pollEvents()}), so its HEAD is the earliest hookable point in this codebase for that
- * purpose — the alternative (hooking inside {@code run()}'s loop body directly) isn't a clean Mixin target
- * since it's inline in a loop, not a call to a named method.
+ * Coordinates client shutdown teardown and NVIDIA Reflex per-frame pacing/simulation markers on
+ * {@link Minecraft}.
  *
- * <p>SIMULATION_START/END bracket the tick/extract work that happens before rendering (from here through
- * just before {@code renderFrame} is called); RENDERSUBMIT/PRESENT markers are set from
- * {@code GameRendererMixin}/{@code VulkanGpuSurfaceMixin} respectively. No-ops entirely unless Reflex is
- * enabled AND {@link RtReflex#applySleepMode} has already succeeded for the current swapchain.
+ * <p>{@link Minecraft#close()} runs after disconnect/progress screens finish rendering and before
+ * Minecraft closes the window surface and destroys the Vulkan device, so RT, overlay, and NGX resources
+ * are torn down at its HEAD.
+ *
+ * <p>The Reflex per-frame sleep call runs at {@link Minecraft#runTick} HEAD (right after
+ * {@code RenderSystem.pollEvents()}), with SIMULATION_START/END bracketing tick/extract work before
+ * {@code renderFrame}; RENDERSUBMIT/PRESENT markers are emitted from {@code GameRendererMixin} and
+ * {@code VulkanGpuSurfaceMixin}.
  */
 @Mixin(Minecraft.class)
 public abstract class MinecraftMixin {
 	@Inject(method = "close", at = @At("HEAD"))
-	private void caustica$destroyUiOverlayBeforeRendererShutdown(CallbackInfo ci) {
-		RtUiOverlay.destroy();
+	private void caustica$shutdownRtBeforeRendererShutdown(CallbackInfo ci) {
+		CausticaClient.shutdownOnClose();
 	}
 
 	@Inject(method = "runTick", at = @At("HEAD"))
@@ -58,7 +58,7 @@ public abstract class MinecraftMixin {
 	}
 
 	private static VulkanDevice caustica$reflexDevice() {
-		if (!RtReflex.enabled()) {
+		if (CausticaClient.isShuttingDown() || !RtReflex.enabled()) {
 			return null;
 		}
 		return ((GpuDeviceAccessor) RenderSystem.getDevice()).caustica$getBackend() instanceof VulkanDevice device
