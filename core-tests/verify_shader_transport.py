@@ -21,6 +21,9 @@ TESTS = {
     "testTerminalCelestialMis": "terminal celestial energy and continuing MIS complement",
     "testTerminalStaticEmitterMis": "terminal static-emitter radiance and reservoir target",
     "testPackRgb9e5AndSegmentRoundTrip": "packRgb9e5 sub-unit precision, PathSegment round trip, and isAirMedium IOR guard",
+    "testSanitizeStoredRadiance": "fp16 radiance clamp and NaN/Inf rejection before outImage store",
+    "testDielectricBranchingAndWeights": "smooth dielectric fallback energy conservation and frosted wrong-hemisphere termination",
+    "testSmoothTransmissionStaticEmitterMis": "static-emitter MIS complementarity across accumulated transmission distance",
 }
 
 

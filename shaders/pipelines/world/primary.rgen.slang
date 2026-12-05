@@ -218,7 +218,8 @@ public PathSegment tracePrimary(PathSegment seg,
 
         // Split once, write both post-interface continuations, and stop Pass A radiance traversal.
         // Pass B owns every radiance trace after this point.
-        bool splitEligible = validTransmission && F > 0.0 && F < 1.0;
+        float2 branchWeights = smoothDielectricBranchWeights(F, validTransmission);
+        bool splitEligible = branchWeights.x > 0.0 && branchWeights.y > 0.0;
         if (splitEligible) {
             MediumStack transmittedMedium = medium;
             if (entering) {
@@ -231,7 +232,7 @@ public PathSegment tracePrimary(PathSegment seg,
             // carries preInterfaceDist and integrates [camera, interface] exactly once for the pixel.
             PathSegment deferred = makePathSegment(
                     offsetSurfaceOrigin(hitPos, geometricNormal, deferredDir, transmitBias),
-                    deferredDir, throughput * (1.0 - F), transmittedMedium,
+                    deferredDir, throughput * branchWeights.y, transmittedMedium,
                     rayConeWidth, rayConeSpread, seed, bounce + 1,
                     true, true, 0.0);
             queue[splitRecord] = packPathSegment(deferred, PATH_NO_NEXT);
@@ -239,19 +240,18 @@ public PathSegment tracePrimary(PathSegment seg,
             float3 reflectedDir = reflect(rd, n);
             PathSegment reflected = makePathSegment(
                     offsetSurfaceOrigin(hitPos, geometricNormal, reflectedDir, SURF_BIAS),
-                    reflectedDir, throughput * F, medium,
+                    reflectedDir, throughput * branchWeights.x, medium,
                     rayConeWidth, rayConeSpread, seed ^ 0xa511e9b3u, bounce + 1,
                     true, true, preDist);
             return reflected;
         }
 
-        bool hasTransmission = validTransmission;
         PathSegment continuation;
-        if (!hasTransmission || F >= 1.0) {
+        if (branchWeights.x > 0.0) {
             float3 reflectedDir = reflect(rd, n);
             continuation = makePathSegment(
                     offsetSurfaceOrigin(hitPos, geometricNormal, reflectedDir, SURF_BIAS),
-                    reflectedDir, throughput * F, medium,
+                    reflectedDir, throughput * branchWeights.x, medium,
                     rayConeWidth, rayConeSpread, seed, bounce + 1,
                     true, true, preDist);
         } else {
@@ -263,7 +263,7 @@ public PathSegment tracePrimary(PathSegment seg,
             }
             continuation = makePathSegment(
                     offsetSurfaceOrigin(hitPos, geometricNormal, deferredDir, transmitBias),
-                    deferredDir, throughput * (1.0 - F), medium,
+                    deferredDir, throughput * branchWeights.y, medium,
                     rayConeWidth, rayConeSpread, seed, bounce + 1,
                     true, true, preDist);
         }

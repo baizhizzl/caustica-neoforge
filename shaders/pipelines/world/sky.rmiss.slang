@@ -114,7 +114,9 @@ float3 skyDome(float3 dir, SkyState state) {
     float2 moonSub = unitToSubUv(float2(moonU, vClamped), lutSize);
     float2 sunUv = float2(sunSub.x, (sunSub.y + float(SKY_VIEW_BODY_SUN)) / float(SKY_VIEW_BODY_COUNT));
     float2 moonUv = float2(moonSub.x, (moonSub.y + float(SKY_VIEW_BODY_MOON)) / float(SKY_VIEW_BODY_COUNT));
-    return skyViewLut.SampleLevel(sunUv, 0.0).rgb + skyViewLut.SampleLevel(moonUv, 0.0).rgb;
+    // Each sky-view LUT slice stores per-lux scattering; scale by each body's illuminance here.
+    return skyViewLut.SampleLevel(sunUv, 0.0).rgb * state.sunIlluminance
+         + skyViewLut.SampleLevel(moonUv, 0.0).rgb * state.moonIlluminance;
 }
 
 [shader("miss")]

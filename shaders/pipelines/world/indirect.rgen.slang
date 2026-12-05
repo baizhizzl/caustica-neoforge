@@ -64,9 +64,8 @@ float3 evaluatePrimaryVolumetrics(float3 ro, float3 rd, float segDist, Medium cu
             // a fully enclosed abyss) is not sunlight, so it contributes nothing instead of leaking a
             // bright fog wall at the chunk boundary.
             VisibilityResult vShadow = visibility(volPos, celestialLight.dir, 256.0);
-            float3 vis = vShadow.transmittance;
+            float3 vis = vShadow.transmittance * waterShadowTransmittance(currentMedium, vShadow, 256.0);
             if (vShadow.waterHitT > 0.0 && max(vis.r, max(vis.g, vis.b)) > 0.0) {
-                vis *= exp(-currentMedium.extinction * vShadow.waterHitT);
                 if (waterWaves) {
                     vis *= waterCausticSpectral(volPos + celestialLight.dir * vShadow.waterHitT,
                             celestialLight.dir, vShadow.waterHitT, causticsIntensity);
@@ -92,7 +91,8 @@ float3 evaluatePrimaryVolumetrics(float3 ro, float3 rd, float segDist, Medium cu
             float sigmaS = airHazeScattering(volPos.y, baseSigma, heightFalloff, seaLevelY);
             if (sigmaS > 1.0e-7) {
                 VisibilityResult vShadow = visibility(volPos, celestialLight.dir, VOLUMETRIC_SHADOW_DIST);
-                float3 vis = vShadow.transmittance;
+                float3 vis = vShadow.transmittance
+                        * waterShadowTransmittance(currentMedium, vShadow, VOLUMETRIC_SHADOW_DIST);
                 if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
                     float cosTheta = dot(rd, celestialLight.dir);
                     float phaseMie = hg(cosTheta, VOLUMETRIC_MIE_G);
@@ -247,6 +247,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, uint cache
     bool showCelestial = seg.showCelestial;
     bool prevSampledDynamic = false;
     float prevBsdfPdf = 0.0;
+    float misPathDist = 0.0;
     bool evalVolumetrics = seg.primaryVisual;
     float4 vp0 = wp[0].visualParams0;
     float4 vp1 = wp[0].visualParams1;
@@ -364,9 +365,10 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, uint cache
             float3 transmittedDir = refract(rd, facetNormal, etaI / etaT);
             float transmitBias = isWater ? SURF_BIAS : INSET_TRANSMIT_BIAS;
 
-            bool hasTransmitted = dot(transmittedDir, transmittedDir) > 0.0
-                    && dot(transmittedDir, geometricNormal) < 0.0;
-            bool chooseReflection = !hasTransmitted || (rndf(seed) < F);
+            bool isTir = dot(transmittedDir, transmittedDir) <= 0.0;
+            bool validTransmission = !isTir && dot(transmittedDir, geometricNormal) < 0.0;
+            bool chooseReflection = chooseDielectricReflection(
+                    frostedDielectric, isTir, validTransmission, F, rndf(seed));
             if (chooseReflection) {
                 float3 reflDir = reflect(rd, facetNormal);
                 if (frostedDielectric) {
@@ -378,6 +380,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, uint cache
                 rd = reflDir;
                 ro = offsetSurfaceOrigin(hitPos, geometricNormal, rd, SURF_BIAS);
             } else {
+                if (!validTransmission) break;
                 float3 refrDir = normalize(transmittedDir);
                 if (frostedDielectric) {
                     float ndt = -dot(n, refrDir);
@@ -402,9 +405,13 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, uint cache
                 showCelestial = true;
                 prevBsdfPdf = 0.0;
                 prevSampledDynamic = false;
+                misPathDist = 0.0;
+            } else {
+                // Smooth transmission preserves showCelestial, prevBsdfPdf, and prevSampledDynamic from
+                // the previous vertex because straight-line shadow rays pass through water/glass; accumulate
+                // segment length so static-emitter MIS evaluates the full vertex-to-emitter distance.
+                misPathDist += max(payload.hitT, 0.0);
             }
-            // Smooth transmission preserves showCelestial, prevBsdfPdf, and prevSampledDynamic from
-            // the previous vertex because straight-line shadow rays already pass through water/glass.
             if (max(throughput.r, max(throughput.g, throughput.b)) <= 1.0e-5) {
                 break;
             }
@@ -482,6 +489,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, uint cache
             showCelestial = false;
             prevSampledDynamic = dynLightsOn;
             prevBsdfPdf = 0.0;
+            misPathDist = 0.0;
             continue;
         }
 
@@ -516,7 +524,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, uint cache
                     emitWeight = 0.0;
                 } else if (gateStaticEmitter) {
                     if (prevBsdfPdf > 0.0) {
-                        float hitDist = max(payload.hitT, 1.0e-3);
+                        float hitDist = max(misPathDist + max(payload.hitT, 0.0), 1.0e-3);
                         float hitCosL = max(dot(n, v), 1.0e-4);
                         emitWeight = powerHeuristic(prevBsdfPdf,
                                 staticEmitterMisPdf(hitDist * hitDist, hitCosL));
@@ -609,6 +617,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, uint cache
         }
 
         bool sampledDynamicHere = dynLightsOn && hitDepth <= 1;
+        misPathDist = 0.0;
 
         // Indirect continuation: importance-sample the diffuse OR the GGX specular lobe.
         if (rndf(seed) < ps) {
@@ -709,5 +718,5 @@ void main() {
         recordIndex = packed.nextRecord;
     }
     float3 stored = frameRadiance * (wp[0].preExposure / float(spp));
-    outImage[pix] = float4(clamp(stored, float3(0.0), float3(HALF_MAX)), 1.0);
+    outImage[pix] = float4(sanitizeStoredRadiance(stored), 1.0);
 }

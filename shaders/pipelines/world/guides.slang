@@ -185,7 +185,7 @@ public void resolveTransmissionGuide(float3 surfacePos, float3 transmittedDir,
         // for inset translucent faces), so RAY_TMIN = 0.001 would skip immediately adjacent solid faces.
         traceGuide(CULL_SECONDARY, ro, 0.0, direction, 10000.0,
                 rayConeWidth, rayConeSpread);
-        if (payload.hitT <= 0.0) {
+        if (payload.hitT < 0.0) {
             setTransmissionGuide((ro + direction * 1.0e6) - camOffset,
                     float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), 1.0,
                     guideFilter * SKY_DIFF_ALBEDO, false);

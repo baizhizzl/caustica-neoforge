@@ -352,3 +352,35 @@ public float staticEmitterMisPdf(float dist2, float cosL) {
     return max(dist2, 1.0e-6) / max(STATIC_EMITTER_REF_AREA * cosL, 1.0e-5);
 }
 
+// Reject non-finite values before writing an fp16 color target, where SPIR-V FClamp is undefined on NaN.
+// Checking the IEEE-754 exponent bits directly avoids fast-math and backend isfinite() discrepancies.
+public float3 sanitizeStoredRadiance(float3 value) {
+    bool finite = ((asuint(value.x) & 0x7f800000u) != 0x7f800000u)
+            && ((asuint(value.y) & 0x7f800000u) != 0x7f800000u)
+            && ((asuint(value.z) & 0x7f800000u) != 0x7f800000u);
+    return finite
+            ? clamp(value, float3(0.0, 0.0, 0.0), float3(HALF_MAX, HALF_MAX, HALF_MAX))
+            : float3(0.0, 0.0, 0.0);
+}
+
+// Partition a smooth dielectric interface between reflection (x) and transmission (y). When transmission
+// is unavailable (TIR or wave-tilted refraction crossing above the geometric plane), all energy routes
+// to reflection so Pass A and Pass B agree on energy conservation.
+public float2 smoothDielectricBranchWeights(float fresnel, bool validTransmission) {
+    if (!validTransmission || fresnel >= 1.0) {
+        return float2(1.0, 0.0);
+    }
+    float f = clamp(fresnel, 0.0, 1.0);
+    return float2(f, 1.0 - f);
+}
+
+// Rough microfacet dielectrics force reflection only on true TIR; non-TIR refractions crossing into the
+// wrong geometric hemisphere terminate on the transmission branch rather than inflating reflection.
+// Smooth dielectrics redirect invalid transmission into full-weight reflection.
+public bool chooseDielectricReflection(bool frosted, bool isTir, bool validTransmission,
+        float fresnel, float u) {
+    if (frosted) {
+        return isTir || (u < fresnel);
+    }
+    return !validTransmission || (u < fresnel);
+}

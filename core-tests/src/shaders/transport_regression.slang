@@ -130,3 +130,48 @@ export __extern_cpp uint testPackRgb9e5AndSegmentRoundTrip() {
     if (any(abs(rt.medium.current.extinction - seg.medium.current.extinction) > float3(1.0e-3))) failed |= 256u;
     return failed;
 }
+
+export __extern_cpp uint testSanitizeStoredRadiance() {
+    uint failed = 0u;
+    float3 normal = sanitizeStoredRadiance(float3(0.25, 12.5, 4096.0));
+    if (any(normal != float3(0.25, 12.5, 4096.0))) failed |= 1u;
+
+    float3 clamped = sanitizeStoredRadiance(float3(-1.0, 100000.0, 0.5));
+    if (any(clamped != float3(0.0, HALF_MAX, 0.5))) failed |= 2u;
+
+    float nanVal = asfloat(0x7fc00000u);
+    float posInf = asfloat(0x7f800000u);
+    float negInf = asfloat(0xff800000u);
+    if (any(sanitizeStoredRadiance(float3(nanVal, 1.0, 2.0)) != float3(0.0))) failed |= 4u;
+    if (any(sanitizeStoredRadiance(float3(1.0, posInf, 2.0)) != float3(0.0))) failed |= 8u;
+    if (any(sanitizeStoredRadiance(float3(1.0, 2.0, negInf)) != float3(0.0))) failed |= 16u;
+    return failed;
+}
+
+export __extern_cpp uint testDielectricBranchingAndWeights() {
+    uint failed = 0u;
+    float2 split = smoothDielectricBranchWeights(0.25, true);
+    if (any(abs(split - float2(0.25, 0.75)) > float2(1.0e-6))) failed |= 1u;
+
+    // Non-TIR wave-tilted water refraction above the geometric plane routes full energy to reflection.
+    float2 waveFallback = smoothDielectricBranchWeights(0.77, false);
+    if (any(waveFallback != float2(1.0, 0.0))) failed |= 2u;
+
+    float2 fullTransmit = smoothDielectricBranchWeights(0.0, true);
+    if (any(fullTransmit != float2(0.0, 1.0))) failed |= 4u;
+
+    // Smooth dielectric mirrors Pass A fallback; frosted dielectric terminates non-TIR wrong-hemisphere samples.
+    if (!chooseDielectricReflection(false, false, false, 0.77, 0.9)) failed |= 8u;
+    if (chooseDielectricReflection(true, false, false, 0.2, 0.5)) failed |= 16u;
+    if (!chooseDielectricReflection(true, false, false, 0.2, 0.1)) failed |= 32u;
+    if (!chooseDielectricReflection(true, true, false, 1.0, 0.99)) failed |= 64u;
+    return failed;
+}
+
+export __extern_cpp uint testSmoothTransmissionStaticEmitterMis() {
+    float fullDist = 9.8 + 0.2;
+    float bsdfPdf = 0.25;
+    float wNee = powerHeuristic(staticEmitterMisPdf(fullDist * fullDist, 1.0), bsdfPdf);
+    float wBsdf = powerHeuristic(bsdfPdf, staticEmitterMisPdf(fullDist * fullDist, 1.0));
+    return abs(wNee + wBsdf - 1.0) > 1.0e-6 ? 1u : 0u;
+}
