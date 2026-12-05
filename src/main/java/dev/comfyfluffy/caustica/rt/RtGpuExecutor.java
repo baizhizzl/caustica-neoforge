@@ -72,12 +72,30 @@ public final class RtGpuExecutor {
     RtGpuExecutor(RtContext ctx) {
         this.ctx = ctx;
         this.computeQueue = ctx.computeQueue();
-        this.buildTimeline = createTimeline("RT terrain build timeline");
-        this.graphicsTimeline = createTimeline("RT graphics-use timeline");
-        createCommandPool();
-        this.thread = new Thread(this::run, "Caustica GPU executor");
-        this.thread.setDaemon(true);
-        this.thread.start();
+        long createdBuildTimeline = 0L;
+        long createdGraphicsTimeline = 0L;
+        try {
+            createdBuildTimeline = createTimeline("RT terrain build timeline");
+            createdGraphicsTimeline = createTimeline("RT graphics-use timeline");
+            this.buildTimeline = createdBuildTimeline;
+            this.graphicsTimeline = createdGraphicsTimeline;
+            createCommandPool();
+            this.thread = new Thread(this::run, "Caustica GPU executor");
+            this.thread.setDaemon(true);
+            this.thread.start();
+        } catch (Throwable t) {
+            if (commandPool != 0L) {
+                VK10.vkDestroyCommandPool(ctx.vk(), commandPool, null);
+                commandPool = 0L;
+            }
+            if (createdGraphicsTimeline != 0L) {
+                VK10.vkDestroySemaphore(ctx.vk(), createdGraphicsTimeline, null);
+            }
+            if (createdBuildTimeline != 0L) {
+                VK10.vkDestroySemaphore(ctx.vk(), createdBuildTimeline, null);
+            }
+            throw t;
+        }
     }
 
     /**
@@ -465,6 +483,11 @@ public final class RtGpuExecutor {
             waitTimeline(buildTimeline, signalValue);
             completed = true;
             VulkanDiagnostics.breadcrumb("async-compute completed buildTimeline=" + signalValue);
+        } catch (Throwable t) {
+            if (submitted && !completed) {
+                latchFailure(t);
+            }
+            throw t;
         } finally {
             // Never retry a failed host wait while unwinding: propagate its original error. A command
             // buffer is safe to release here only if submission never happened or completion was observed.

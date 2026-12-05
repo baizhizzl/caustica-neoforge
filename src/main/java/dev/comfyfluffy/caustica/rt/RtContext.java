@@ -71,6 +71,7 @@ public final class RtContext {
     private final int accelerationStructureScratchAlignment;
     private final long updateAfterBindCombinedImageSamplerLimit;
     private long commandPool;
+    private boolean vmaDestroyed;
 
     private RtContext(VulkanDevice device, long vma, int handleSize, int baseAlign, int handleAlign,
                       int maxSbtStride, int scratchAlign, long updateAfterBindCombinedImageSamplerLimit) {
@@ -133,41 +134,46 @@ public final class RtContext {
                     .pVulkanFunctions(fns);
             PointerBuffer pVma = stack.mallocPointer(1);
             check(Vma.vmaCreateAllocator(aci, pVma), "vmaCreateAllocator(RT)");
+            long allocator = pVma.get(0);
+            try {
+                // RT pipeline limits for SBT layout.
+                VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtProps = VkPhysicalDeviceRayTracingPipelinePropertiesKHR
+                        .calloc(stack).sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR);
+                VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps =
+                        VkPhysicalDeviceAccelerationStructurePropertiesKHR.calloc(stack).sType$Default();
+                VkPhysicalDeviceDescriptorIndexingProperties descriptorProps =
+                        VkPhysicalDeviceDescriptorIndexingProperties.calloc(stack).sType$Default();
+                rtProps.pNext(asProps.address());
+                asProps.pNext(descriptorProps.address());
+                VkPhysicalDeviceProperties2 props2 = VkPhysicalDeviceProperties2.calloc(stack).sType$Default().pNext(rtProps.address());
+                VK12.vkGetPhysicalDeviceProperties2(phys, props2);
 
-            // RT pipeline limits for SBT layout.
-            VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtProps = VkPhysicalDeviceRayTracingPipelinePropertiesKHR
-                    .calloc(stack).sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR);
-            VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps =
-                    VkPhysicalDeviceAccelerationStructurePropertiesKHR.calloc(stack).sType$Default();
-            VkPhysicalDeviceDescriptorIndexingProperties descriptorProps =
-                    VkPhysicalDeviceDescriptorIndexingProperties.calloc(stack).sType$Default();
-            rtProps.pNext(asProps.address());
-            asProps.pNext(descriptorProps.address());
-            VkPhysicalDeviceProperties2 props2 = VkPhysicalDeviceProperties2.calloc(stack).sType$Default().pNext(rtProps.address());
-            VK12.vkGetPhysicalDeviceProperties2(phys, props2);
+                var limits = props2.properties().limits();
+                long combinedImageSamplerLimit = minUnsigned(
+                        limits.maxPerStageDescriptorSamplers(),
+                        limits.maxPerStageDescriptorSampledImages(),
+                        limits.maxDescriptorSetSamplers(),
+                        limits.maxDescriptorSetSampledImages(),
+                        descriptorProps.maxPerStageDescriptorUpdateAfterBindSamplers(),
+                        descriptorProps.maxPerStageDescriptorUpdateAfterBindSampledImages(),
+                        descriptorProps.maxDescriptorSetUpdateAfterBindSamplers(),
+                        descriptorProps.maxDescriptorSetUpdateAfterBindSampledImages(),
+                        descriptorProps.maxUpdateAfterBindDescriptorsInAllPools());
 
-            var limits = props2.properties().limits();
-            long combinedImageSamplerLimit = minUnsigned(
-                    limits.maxPerStageDescriptorSamplers(),
-                    limits.maxPerStageDescriptorSampledImages(),
-                    limits.maxDescriptorSetSamplers(),
-                    limits.maxDescriptorSetSampledImages(),
-                    descriptorProps.maxPerStageDescriptorUpdateAfterBindSamplers(),
-                    descriptorProps.maxPerStageDescriptorUpdateAfterBindSampledImages(),
-                    descriptorProps.maxDescriptorSetUpdateAfterBindSamplers(),
-                    descriptorProps.maxDescriptorSetUpdateAfterBindSampledImages(),
-                    descriptorProps.maxUpdateAfterBindDescriptorsInAllPools());
+                CausticaMod.LOGGER.info(
+                        "RT portability limits: SBT handleAlignment={}, baseAlignment={}, maxStride={}; "
+                                + "AS scratchAlignment={}; update-after-bind combined-sampler limit={}",
+                        rtProps.shaderGroupHandleAlignment(), rtProps.shaderGroupBaseAlignment(),
+                        Integer.toUnsignedLong(rtProps.maxShaderGroupStride()),
+                        asProps.minAccelerationStructureScratchOffsetAlignment(), combinedImageSamplerLimit);
 
-            CausticaMod.LOGGER.info(
-                    "RT portability limits: SBT handleAlignment={}, baseAlignment={}, maxStride={}; "
-                            + "AS scratchAlignment={}; update-after-bind combined-sampler limit={}",
-                    rtProps.shaderGroupHandleAlignment(), rtProps.shaderGroupBaseAlignment(),
-                    Integer.toUnsignedLong(rtProps.maxShaderGroupStride()),
-                    asProps.minAccelerationStructureScratchOffsetAlignment(), combinedImageSamplerLimit);
-
-            return new RtContext(device, pVma.get(0), rtProps.shaderGroupHandleSize(), rtProps.shaderGroupBaseAlignment(),
-                    rtProps.shaderGroupHandleAlignment(), rtProps.maxShaderGroupStride(),
-                    asProps.minAccelerationStructureScratchOffsetAlignment(), combinedImageSamplerLimit);
+                return new RtContext(device, allocator, rtProps.shaderGroupHandleSize(), rtProps.shaderGroupBaseAlignment(),
+                        rtProps.shaderGroupHandleAlignment(), rtProps.maxShaderGroupStride(),
+                        asProps.minAccelerationStructureScratchOffsetAlignment(), combinedImageSamplerLimit);
+            } catch (Throwable t) {
+                Vma.vmaDestroyAllocator(allocator);
+                throw t;
+            }
         }
     }
 
@@ -588,16 +594,50 @@ public final class RtContext {
     }
 
     public void destroy() {
-        gpuExecutor.shutdown();
-        if (commandPool != 0L) {
-            VK10.vkDestroyCommandPool(vk, commandPool, null);
-            commandPool = 0L;
+        Throwable failure = null;
+        try {
+            gpuExecutor.shutdown();
+        } catch (Throwable t) {
+            failure = t;
+        } finally {
+            try {
+                if (commandPool != 0L) {
+                    VK10.vkDestroyCommandPool(vk, commandPool, null);
+                    commandPool = 0L;
+                }
+            } catch (Throwable t) {
+                if (failure == null) {
+                    failure = t;
+                } else {
+                    failure.addSuppressed(t);
+                }
+            }
+            try {
+                if (vma != 0L && !vmaDestroyed) {
+                    vmaDestroyed = true;
+                    Vma.vmaDestroyAllocator(vma);
+                }
+            } catch (Throwable t) {
+                if (failure == null) {
+                    failure = t;
+                } else {
+                    failure.addSuppressed(t);
+                }
+            }
+            if (instance == this) {
+                instance = null;
+            }
+            unavailable = false;
         }
-        if (vma != 0L) {
-            Vma.vmaDestroyAllocator(vma);
+        if (failure != null) {
+            if (failure instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (failure instanceof Error error) {
+                throw error;
+            }
+            throw new IllegalStateException("RT context teardown failed", failure);
         }
-        instance = null;
-        unavailable = false;
     }
 
     private void ensurePool() {

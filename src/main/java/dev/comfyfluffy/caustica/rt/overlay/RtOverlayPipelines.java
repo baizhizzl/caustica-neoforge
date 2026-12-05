@@ -193,6 +193,10 @@ public final class RtOverlayPipelines {
 
     private static Pipeline createGraphics(RtContext ctx, Spec spec, String label) {
         VkDevice vk = ctx.vk();
+        long layout = 0L;
+        long vertModule = 0L;
+        long fragModule = 0L;
+        long handle = 0L;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             LongBuffer p = stack.mallocLong(1);
 
@@ -206,11 +210,11 @@ public final class RtOverlayPipelines {
                 layoutCi.pSetLayouts(stack.longs(spec.descriptorSetLayout));
             }
             check(VK10.vkCreatePipelineLayout(vk, layoutCi, null, p), "vkCreatePipelineLayout(" + label + ")");
-            long layout = p.get(0);
+            layout = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_PIPELINE_LAYOUT, layout, label + " pipeline layout");
 
-            long vertModule = loadModule(vk, stack, spec.vertSpv);
-            long fragModule = loadModule(vk, stack, spec.fragSpv);
+            vertModule = loadModule(vk, stack, spec.vertSpv);
+            fragModule = loadModule(vk, stack, spec.fragSpv);
             VkPipelineShaderStageCreateInfo.Buffer stages = VkPipelineShaderStageCreateInfo.calloc(2, stack);
             stages.get(0).sType$Default().stage(VK10.VK_SHADER_STAGE_VERTEX_BIT).module(vertModule).pName(stack.UTF8("main"));
             stages.get(1).sType$Default().stage(VK10.VK_SHADER_STAGE_FRAGMENT_BIT).module(fragModule).pName(stack.UTF8("main"));
@@ -241,12 +245,7 @@ public final class RtOverlayPipelines {
                     VK10.VK_COLOR_COMPONENT_R_BIT | VK10.VK_COLOR_COMPONENT_G_BIT
                             | VK10.VK_COLOR_COMPONENT_B_BIT | VK10.VK_COLOR_COMPONENT_A_BIT);
             if (spec.blend == Blend.ALPHA) {
-                // Straight-alpha "over": the fragment's own rgb is scaled by ITS OWN alpha before adding —
-                // see Blend.ALPHA's doc for why this leaves the destination premultiplied once more than one
-                // layer has drawn onto it, even though every individual source is straight. Alpha channel
-                // correctly accumulates (outA = srcA + dstA*(1-srcA)) rather than preserving whatever was
-                // already there (srcAlphaFactor=ZERO/dstAlphaFactor=ONE would silently discard every
-                // feature's alpha contribution — bit us once already, see memory).
+                // Straight-alpha "over" with Porter-Duff alpha accumulation (outA = srcA + dstA*(1-srcA)).
                 blendAttach.get(0).blendEnable(true)
                         .srcColorBlendFactor(VK10.VK_BLEND_FACTOR_SRC_ALPHA)
                         .dstColorBlendFactor(VK10.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
@@ -294,11 +293,24 @@ public final class RtOverlayPipelines {
             LongBuffer pPipeline = stack.mallocLong(1);
             check(VK10.vkCreateGraphicsPipelines(vk, VK10.VK_NULL_HANDLE, gpci, null, pPipeline),
                     "vkCreateGraphicsPipelines(" + label + ")");
-            long handle = pPipeline.get(0);
+            handle = pPipeline.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_PIPELINE, handle, label + " pipeline");
-            VK10.vkDestroyShaderModule(vk, vertModule, null);
-            VK10.vkDestroyShaderModule(vk, fragModule, null);
             return new Pipeline(layout, handle);
+        } catch (Throwable t) {
+            if (handle != 0L) {
+                VK10.vkDestroyPipeline(vk, handle, null);
+            }
+            if (layout != 0L) {
+                VK10.vkDestroyPipelineLayout(vk, layout, null);
+            }
+            throw t;
+        } finally {
+            if (fragModule != 0L) {
+                VK10.vkDestroyShaderModule(vk, fragModule, null);
+            }
+            if (vertModule != 0L) {
+                VK10.vkDestroyShaderModule(vk, vertModule, null);
+            }
         }
     }
 
@@ -367,6 +379,8 @@ public final class RtOverlayPipelines {
 
     public static ReadOnlyImageSet readOnlyImageSet(RtContext ctx, int stageFlags, String label) {
         VkDevice vk = ctx.vk();
+        long dsl = 0L;
+        long pool = 0L;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             LongBuffer p = stack.mallocLong(1);
             VkDescriptorSetLayoutBinding.Buffer binds = VkDescriptorSetLayoutBinding.calloc(1, stack);
@@ -374,14 +388,14 @@ public final class RtOverlayPipelines {
                     .descriptorCount(1).stageFlags(stageFlags);
             VkDescriptorSetLayoutCreateInfo dslci = VkDescriptorSetLayoutCreateInfo.calloc(stack).sType$Default().pBindings(binds);
             check(VK10.vkCreateDescriptorSetLayout(vk, dslci, null, p), "vkCreateDescriptorSetLayout(" + label + ")");
-            long dsl = p.get(0);
+            dsl = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, dsl, label + " descriptor set layout");
 
             VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(1, stack);
             poolSizes.get(0).type(VK10.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).descriptorCount(1);
             VkDescriptorPoolCreateInfo dpci = VkDescriptorPoolCreateInfo.calloc(stack).sType$Default().maxSets(1).pPoolSizes(poolSizes);
             check(VK10.vkCreateDescriptorPool(vk, dpci, null, p), "vkCreateDescriptorPool(" + label + ")");
-            long pool = p.get(0);
+            pool = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_POOL, pool, label + " descriptor pool");
 
             VkDescriptorSetAllocateInfo dsai = VkDescriptorSetAllocateInfo.calloc(stack).sType$Default()
@@ -391,6 +405,14 @@ public final class RtOverlayPipelines {
             long set = pSet.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_SET, set, label + " descriptor set");
             return new ReadOnlyImageSet(dsl, pool, set);
+        } catch (Throwable t) {
+            if (pool != 0L) {
+                VK10.vkDestroyDescriptorPool(vk, pool, null);
+            }
+            if (dsl != 0L) {
+                VK10.vkDestroyDescriptorSetLayout(vk, dsl, null);
+            }
+            throw t;
         }
     }
 
@@ -437,6 +459,8 @@ public final class RtOverlayPipelines {
 
     public static SampledImageSet sampledImageSet(RtContext ctx, int stageFlags, String label) {
         VkDevice vk = ctx.vk();
+        long dsl = 0L;
+        long pool = 0L;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             LongBuffer p = stack.mallocLong(1);
             VkDescriptorSetLayoutBinding.Buffer binds = VkDescriptorSetLayoutBinding.calloc(1, stack);
@@ -444,14 +468,14 @@ public final class RtOverlayPipelines {
                     .descriptorCount(1).stageFlags(stageFlags);
             VkDescriptorSetLayoutCreateInfo dslci = VkDescriptorSetLayoutCreateInfo.calloc(stack).sType$Default().pBindings(binds);
             check(VK10.vkCreateDescriptorSetLayout(vk, dslci, null, p), "vkCreateDescriptorSetLayout(" + label + ")");
-            long dsl = p.get(0);
+            dsl = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, dsl, label + " descriptor set layout");
 
             VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(1, stack);
             poolSizes.get(0).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(1);
             VkDescriptorPoolCreateInfo dpci = VkDescriptorPoolCreateInfo.calloc(stack).sType$Default().maxSets(1).pPoolSizes(poolSizes);
             check(VK10.vkCreateDescriptorPool(vk, dpci, null, p), "vkCreateDescriptorPool(" + label + ")");
-            long pool = p.get(0);
+            pool = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_POOL, pool, label + " descriptor pool");
 
             VkDescriptorSetAllocateInfo dsai = VkDescriptorSetAllocateInfo.calloc(stack).sType$Default()
@@ -461,6 +485,14 @@ public final class RtOverlayPipelines {
             long set = pSet.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_SET, set, label + " descriptor set");
             return new SampledImageSet(dsl, pool, set);
+        } catch (Throwable t) {
+            if (pool != 0L) {
+                VK10.vkDestroyDescriptorPool(vk, pool, null);
+            }
+            if (dsl != 0L) {
+                VK10.vkDestroyDescriptorSetLayout(vk, dsl, null);
+            }
+            throw t;
         }
     }
 
@@ -516,14 +548,22 @@ public final class RtOverlayPipelines {
         /** Recreate the backing descriptor pool (device must be idle) while preserving {@link #layout}. */
         public void resetPool(RtContext ctx, int maxSets, String label) {
             VkDevice vk = ctx.vk();
-            VK10.vkDestroyDescriptorPool(vk, pool, null);
+            if (pool != 0L) {
+                VK10.vkDestroyDescriptorPool(vk, pool, null);
+                pool = 0L;
+                capacity = 0;
+            }
             pool = createSampledImageDescriptorPool(ctx, maxSets, label);
             capacity = maxSets;
         }
 
         /** Frees every descriptor set ever allocated from this pool, along with the pool and layout. */
         public void destroy(VkDevice vk) {
-            VK10.vkDestroyDescriptorPool(vk, pool, null);
+            if (pool != 0L) {
+                VK10.vkDestroyDescriptorPool(vk, pool, null);
+                pool = 0L;
+                capacity = 0;
+            }
             VK10.vkDestroyDescriptorSetLayout(vk, layout, null);
         }
     }
@@ -545,6 +585,7 @@ public final class RtOverlayPipelines {
 
     public static SampledImageSetPool sampledImageSetPool(RtContext ctx, int stageFlags, int maxSets, String label) {
         VkDevice vk = ctx.vk();
+        long dsl = 0L;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             LongBuffer p = stack.mallocLong(1);
             VkDescriptorSetLayoutBinding.Buffer binds = VkDescriptorSetLayoutBinding.calloc(1, stack);
@@ -552,11 +593,16 @@ public final class RtOverlayPipelines {
                     .descriptorCount(1).stageFlags(stageFlags);
             VkDescriptorSetLayoutCreateInfo dslci = VkDescriptorSetLayoutCreateInfo.calloc(stack).sType$Default().pBindings(binds);
             check(VK10.vkCreateDescriptorSetLayout(vk, dslci, null, p), "vkCreateDescriptorSetLayout(" + label + ")");
-            long dsl = p.get(0);
+            dsl = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, dsl, label + " descriptor set layout");
 
             long pool = createSampledImageDescriptorPool(ctx, maxSets, label);
             return new SampledImageSetPool(dsl, pool, maxSets);
+        } catch (Throwable t) {
+            if (dsl != 0L) {
+                VK10.vkDestroyDescriptorSetLayout(vk, dsl, null);
+            }
+            throw t;
         }
     }
 
@@ -615,6 +661,8 @@ public final class RtOverlayPipelines {
 
     public static AccelStructureSet accelStructureSet(RtContext ctx, int stageFlags, String label) {
         VkDevice vk = ctx.vk();
+        long dsl = 0L;
+        long pool = 0L;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             LongBuffer p = stack.mallocLong(1);
             VkDescriptorSetLayoutBinding.Buffer binds = VkDescriptorSetLayoutBinding.calloc(1, stack);
@@ -622,7 +670,7 @@ public final class RtOverlayPipelines {
                     .descriptorCount(1).stageFlags(stageFlags);
             VkDescriptorSetLayoutCreateInfo dslci = VkDescriptorSetLayoutCreateInfo.calloc(stack).sType$Default().pBindings(binds);
             check(VK10.vkCreateDescriptorSetLayout(vk, dslci, null, p), "vkCreateDescriptorSetLayout(" + label + ")");
-            long dsl = p.get(0);
+            dsl = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, dsl, label + " descriptor set layout");
 
             int ring = AccelStructureSet.RING;
@@ -630,7 +678,7 @@ public final class RtOverlayPipelines {
             poolSizes.get(0).type(KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR).descriptorCount(ring);
             VkDescriptorPoolCreateInfo dpci = VkDescriptorPoolCreateInfo.calloc(stack).sType$Default().maxSets(ring).pPoolSizes(poolSizes);
             check(VK10.vkCreateDescriptorPool(vk, dpci, null, p), "vkCreateDescriptorPool(" + label + ")");
-            long pool = p.get(0);
+            pool = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_POOL, pool, label + " descriptor pool");
 
             LongBuffer dsls = stack.mallocLong(ring);
@@ -647,6 +695,14 @@ public final class RtOverlayPipelines {
                 RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_SET, sets[i], label + " descriptor set " + i);
             }
             return new AccelStructureSet(dsl, pool, sets);
+        } catch (Throwable t) {
+            if (pool != 0L) {
+                VK10.vkDestroyDescriptorPool(vk, pool, null);
+            }
+            if (dsl != 0L) {
+                VK10.vkDestroyDescriptorSetLayout(vk, dsl, null);
+            }
+            throw t;
         }
     }
 

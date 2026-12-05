@@ -43,13 +43,13 @@ import dev.comfyfluffy.caustica.rt.entity.RtEntities;
  * {@code RtEntities}); this feature only ever sees tags that already passed that check, so — unlike
  * vanilla, which draws a translucent "ghost" copy through walls — an occluded tag simply isn't submitted.
  *
- * <p>Glyphs are grouped by font-atlas page ({@link GpuTextureView} identity: the default ASCII page vs.
- * the unicode-fallback page, say) into one merged vertex buffer per page, each drawn with its page bound
- * as a real combined-image-sampler (not bindless — this is a plain forward raster pass, not in-RT
- * shading) — one descriptor set PER page (see {@link RtOverlayPipelines.SampledImageSetPool}), since a
- * single set rewritten between pages would leave every draw in the command buffer sampling whichever page
- * was bound last. Non-indexed (2 triangles/quad, 6 vertices) — text volume is small enough that doubling
- * two shared corners per quad isn't worth an index buffer.
+ * <p>Glyphs and background quads are accumulated in exact submission order into one merged vertex buffer
+ * per frame, split into contiguous draw runs whenever the font-atlas page ({@link GpuTextureView}
+ * identity) changes so translucent backgrounds always draw behind their glyphs and overlapping tags stay
+ * in painter's order. Each distinct page gets its own immutable combined-image-sampler descriptor set
+ * (see {@link RtOverlayPipelines.SampledImageSetPool}), since rewriting a single set between draws would
+ * leave every draw in the command buffer sampling whichever page was bound last. Non-indexed (2 triangles/
+ * quad, 6 vertices).
  */
 final class RtNameTagFeature implements RtOverlayFeature {
     // mat4 curViewProj (0, 64B) + vec3 camOffset (64, padded to 16B) = 80B.
@@ -75,22 +75,69 @@ final class RtNameTagFeature implements RtOverlayFeature {
 
     // One descriptor set per distinct live font-atlas page, allocated once and reused across frames.
     private final Map<GpuTextureView, Long> pageSets = new IdentityHashMap<>();
-    private final Map<GpuTextureView, PageBuilder> pages = new IdentityHashMap<>();
+    private final OrderedVertexBatch<GpuTextureView> batch = new OrderedVertexBatch<>();
+    private final Map<GpuTextureView, Boolean> distinctViews = new IdentityHashMap<>();
     private final GlyphCapture glyphCapture = new GlyphCapture();
     private final Matrix4f pose = new Matrix4f();
     private final Matrix4f viewProj = new Matrix4f();
     private float camOffX, camOffY, camOffZ;
-    private final List<DrawPage> drawPages = new ArrayList<>();
+    private RtBuffer mergedVbo;
+    private final List<DrawRun> drawRuns = new ArrayList<>();
 
-    private record DrawPage(long set, RtBuffer vbo, int vertexCount) {
+    private record DrawRun(long set, int firstVertex, int vertexCount) {
     }
 
-    /** One font-atlas page's accumulated glyph quads this frame: x,y,z,u,v per vertex + a packed colour. */
-    private static final class PageBuilder {
+    /**
+     * Ordered vertex accumulator that coalesces only adjacent quads sharing the same texture key
+     * (by identity), preserving exact painter's order across background boxes, multi-page glyphs,
+     * and overlapping name tags.
+     */
+    static final class OrderedVertexBatch<K> {
+        static final class Run<K> {
+            final K key;
+            final int firstVertex;
+            int vertexCount;
+
+            Run(K key, int firstVertex) {
+                this.key = key;
+                this.firstVertex = firstVertex;
+            }
+        }
+
         final FloatArrayList posUv = new FloatArrayList();
         final IntArrayList colors = new IntArrayList();
+        final List<Run<K>> runs = new ArrayList<>();
+        private Run<K> activeRun;
 
-        int vertexCount() {
+        void clear() {
+            posUv.clear();
+            colors.clear();
+            runs.clear();
+            activeRun = null;
+        }
+
+        void selectKey(K key) {
+            if (activeRun != null && activeRun.key == key) {
+                return;
+            }
+            activeRun = new Run<>(key, colors.size());
+            runs.add(activeRun);
+        }
+
+        void addVertex(float x, float y, float z, float u, float v, int color) {
+            if (activeRun == null) {
+                throw new IllegalStateException("No active texture run selected");
+            }
+            posUv.add(x);
+            posUv.add(y);
+            posUv.add(z);
+            posUv.add(u);
+            posUv.add(v);
+            colors.add(color);
+            activeRun.vertexCount++;
+        }
+
+        int totalVertices() {
             return colors.size();
         }
     }
@@ -109,7 +156,7 @@ final class RtNameTagFeature implements RtOverlayFeature {
 
         Font font = Minecraft.getInstance().font;
         Quaternionf billboard = RtEntities.INSTANCE.cameraOrientation();
-        pages.clear();
+        batch.clear();
         for (RtEntities.NameTagEntity tag : tags) {
             pose.identity().translate(tag.x(), tag.y(), tag.z()).rotate(billboard)
                     .scale(EntityRenderer.NAMETAG_SCALE, -EntityRenderer.NAMETAG_SCALE, EntityRenderer.NAMETAG_SCALE);
@@ -118,35 +165,38 @@ final class RtNameTagFeature implements RtOverlayFeature {
             glyphCapture.pose = pose;
             text.visit(glyphCapture);
         }
-        if (pages.isEmpty()) {
+        int totalVertices = batch.totalVertices();
+        if (totalVertices == 0) {
             return false; // every tag shaped to zero glyphs (blank name — shouldn't normally happen)
         }
 
         pageSets.keySet().removeIf(GpuTextureView::isClosed);
+        distinctViews.clear();
         int neededNew = 0;
-        for (Map.Entry<GpuTextureView, PageBuilder> e : pages.entrySet()) {
-            GpuTextureView view = e.getKey();
-            if (e.getValue().vertexCount() == 0 || view == null || view.isClosed() || vkImageView(view) == 0L) {
+        for (OrderedVertexBatch.Run<GpuTextureView> run : batch.runs) {
+            GpuTextureView view = run.key;
+            if (run.vertexCount == 0 || view == null || view.isClosed() || vkImageView(view) == 0L) {
                 continue;
             }
-            if (!pageSets.containsKey(view)) {
+            if (distinctViews.put(view, Boolean.TRUE) == null && !pageSets.containsKey(view)) {
                 neededNew++;
             }
         }
+        if (distinctViews.isEmpty()) {
+            return false;
+        }
         if (allocatedSets + neededNew > imageSetPool.capacity()) {
             ctx.waitIdle();
-            int newCapacity = Math.max(imageSetPool.capacity() * 2, pages.size() * 2);
+            int newCapacity = Math.max(imageSetPool.capacity() * 2, distinctViews.size() * 2);
             imageSetPool.resetPool(ctx, newCapacity, "name tag");
             pageSets.clear();
             allocatedSets = 0;
         }
 
-        drawPages.clear();
-        for (Map.Entry<GpuTextureView, PageBuilder> e : pages.entrySet()) {
-            GpuTextureView view = e.getKey();
-            PageBuilder b = e.getValue();
-            int vertexCount = b.vertexCount();
-            if (vertexCount == 0 || view == null || view.isClosed()) {
+        drawRuns.clear();
+        for (OrderedVertexBatch.Run<GpuTextureView> run : batch.runs) {
+            GpuTextureView view = run.key;
+            if (run.vertexCount == 0 || view == null || view.isClosed()) {
                 continue;
             }
             long viewHandle = vkImageView(view);
@@ -159,21 +209,23 @@ final class RtNameTagFeature implements RtOverlayFeature {
                 pageSets.put(view, set);
                 allocatedSets++;
             }
-            RtBuffer vbo = pool.acquireVertex(ctx, (long) vertexCount * VERTEX_STRIDE, "name tag vbo");
-            ByteBuffer buf = MemoryUtil.memByteBuffer(vbo.mapped, vertexCount * VERTEX_STRIDE).order(ByteOrder.LITTLE_ENDIAN);
-            float[] posUv = b.posUv.elements();
-            for (int v = 0; v < vertexCount; v++) {
-                int o = v * 5;
-                buf.putFloat(posUv[o]).putFloat(posUv[o + 1]).putFloat(posUv[o + 2]);
-                buf.putFloat(posUv[o + 3]).putFloat(posUv[o + 4]);
-                buf.putInt(ARGB.toABGR(b.colors.getInt(v))); // R8G8B8A8_UNORM memory order = ABGR-packed int
-            }
-            vbo.flush(0L, (long) vertexCount * VERTEX_STRIDE);
-            drawPages.add(new DrawPage(set, vbo, vertexCount));
+            drawRuns.add(new DrawRun(set, run.firstVertex, run.vertexCount));
         }
-        if (drawPages.isEmpty()) {
+        if (drawRuns.isEmpty()) {
             return false;
         }
+
+        mergedVbo = pool.acquireVertex(ctx, (long) totalVertices * VERTEX_STRIDE, "name tag vbo");
+        ByteBuffer buf = MemoryUtil.memByteBuffer(mergedVbo.mapped, totalVertices * VERTEX_STRIDE)
+                .order(ByteOrder.LITTLE_ENDIAN);
+        float[] posUv = batch.posUv.elements();
+        for (int v = 0; v < totalVertices; v++) {
+            int o = v * 5;
+            buf.putFloat(posUv[o]).putFloat(posUv[o + 1]).putFloat(posUv[o + 2]);
+            buf.putFloat(posUv[o + 3]).putFloat(posUv[o + 4]);
+            buf.putInt(ARGB.toABGR(batch.colors.getInt(v))); // R8G8B8A8_UNORM memory order = ABGR-packed int
+        }
+        mergedVbo.flush(0L, (long) totalVertices * VERTEX_STRIDE);
 
         viewProj.set(RtComposite.INSTANCE.currentViewProjection());
         camOffX = RtEntities.INSTANCE.glowCamOffsetX();
@@ -184,19 +236,22 @@ final class RtNameTagFeature implements RtOverlayFeature {
 
     private void ensureResources(RtContext ctx) {
         this.ctx = ctx;
-        if (pipeline != null) {
-            return;
+        if (imageSetPool == null) {
+            imageSetPool = RtOverlayPipelines.sampledImageSetPool(ctx, VK10.VK_SHADER_STAGE_FRAGMENT_BIT, INITIAL_ATLAS_PAGES, "name tag");
+            allocatedSets = 0;
         }
-        imageSetPool = RtOverlayPipelines.sampledImageSetPool(ctx, VK10.VK_SHADER_STAGE_FRAGMENT_BIT, INITIAL_ATLAS_PAGES, "name tag");
-        allocatedSets = 0;
-        sampler = RtOverlayPipelines.createNearestClampSampler(ctx, "name tag font atlas");
-        pipeline = new RtOverlayPipelines.Spec("name_tag/vertex.vert.spv", "name_tag/fragment.frag.spv")
-                .vertex(RtOverlayPipelines.VertexFormat.POSITION_TEX_COLOR)
-                .blend(RtOverlayPipelines.Blend.ALPHA)
-                .attachment(RtWorldOverlay.TARGET_FORMAT)
-                .push(PUSH_BYTES, VK10.VK_SHADER_STAGE_VERTEX_BIT)
-                .descriptorSetLayout(imageSetPool.layout)
-                .build(ctx, "name tag");
+        if (sampler == 0L) {
+            sampler = RtOverlayPipelines.createNearestClampSampler(ctx, "name tag font atlas");
+        }
+        if (pipeline == null) {
+            pipeline = new RtOverlayPipelines.Spec("name_tag/vertex.vert.spv", "name_tag/fragment.frag.spv")
+                    .vertex(RtOverlayPipelines.VertexFormat.POSITION_TEX_COLOR)
+                    .blend(RtOverlayPipelines.Blend.ALPHA)
+                    .attachment(RtWorldOverlay.TARGET_FORMAT)
+                    .push(PUSH_BYTES, VK10.VK_SHADER_STAGE_VERTEX_BIT)
+                    .descriptorSetLayout(imageSetPool.layout)
+                    .build(ctx, "name tag");
+        }
     }
 
     @Override
@@ -206,15 +261,15 @@ final class RtNameTagFeature implements RtOverlayFeature {
             RtWorldOverlay.beginColorRendering(cmd, stack, targetView, width, height, false);
             try {
                 VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle);
+                VK10.vkCmdBindVertexBuffers(cmd, 0, stack.longs(mergedVbo.handle), stack.longs(0L));
                 ByteBuffer push = stack.malloc(PUSH_BYTES);
                 viewProj.get(0, push);
                 push.putFloat(64, camOffX).putFloat(68, camOffY).putFloat(72, camOffZ);
                 VK10.vkCmdPushConstants(cmd, pipeline.layout, VK10.VK_SHADER_STAGE_VERTEX_BIT, 0, push);
-                for (DrawPage page : drawPages) {
+                for (DrawRun run : drawRuns) {
                     VK10.vkCmdBindDescriptorSets(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout, 0,
-                            stack.longs(page.set), null);
-                    VK10.vkCmdBindVertexBuffers(cmd, 0, stack.longs(page.vbo.handle), stack.longs(0L));
-                    VK10.vkCmdDraw(cmd, page.vertexCount, 1, 0, 0);
+                            stack.longs(run.set), null);
+                    VK10.vkCmdDraw(cmd, run.vertexCount, 1, run.firstVertex, 0);
                 }
             } finally {
                 RtWorldOverlay.endRendering(cmd);
@@ -247,6 +302,10 @@ final class RtNameTagFeature implements RtOverlayFeature {
         }
         pageSets.clear();
         allocatedSets = 0;
+        batch.clear();
+        distinctViews.clear();
+        drawRuns.clear();
+        mergedVbo = null;
         if (sampler != 0L) {
             VK10.vkDestroySampler(ctx.vk(), sampler, null);
             sampler = 0L;
@@ -262,15 +321,14 @@ final class RtNameTagFeature implements RtOverlayFeature {
     }
 
     /**
-     * Adapts glyph rendering's builder-style {@link VertexConsumer} calls into {@link PageBuilder} arrays,
-     * batching by the glyph/effect's source atlas page. Every {@code TextRenderable.render} call emits
+     * Adapts glyph rendering's builder-style {@link VertexConsumer} calls into {@link OrderedVertexBatch}
+     * runs keyed by each glyph/effect's source atlas page. Every {@code TextRenderable.render} call emits
      * whole quads (4 vertices each: top-left, bottom-left, bottom-right, top-right — see {@code
-     * BakedSheetGlyph.render}/{@code buildEffect}), so a 4-vertex rolling buffer is enough to expand each
-     * quad into 2 triangles (no index buffer) as the 4th vertex of each one commits.
+     * BakedSheetGlyph.render}/{@code buildEffect}), so a 4-vertex rolling buffer expands each quad into
+     * 2 triangles (no index buffer) as the 4th vertex of each one commits.
      */
     private final class GlyphCapture implements Font.GlyphVisitor, VertexConsumer {
         Matrix4f pose;
-        PageBuilder current;
         private final float[] qx = new float[4], qy = new float[4], qz = new float[4], qu = new float[4], qv = new float[4];
         private final int[] qc = new int[4];
         private int quadCount;
@@ -279,7 +337,7 @@ final class RtNameTagFeature implements RtOverlayFeature {
 
         @Override
         public void acceptRenderable(TextRenderable renderable) {
-            current = pages.computeIfAbsent(renderable.textureView(), k -> new PageBuilder());
+            batch.selectKey(renderable.textureView());
             quadCount = 0;
             renderable.render(pose, this, 0, false);
         }
@@ -348,12 +406,7 @@ final class RtNameTagFeature implements RtOverlayFeature {
         }
 
         private void emitVertex(int i) {
-            current.posUv.add(qx[i]);
-            current.posUv.add(qy[i]);
-            current.posUv.add(qz[i]);
-            current.posUv.add(qu[i]);
-            current.posUv.add(qv[i]);
-            current.colors.add(qc[i]);
+            batch.addVertex(qx[i], qy[i], qz[i], qu[i], qv[i], qc[i]);
         }
 
         @Override

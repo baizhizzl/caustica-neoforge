@@ -109,6 +109,9 @@ public final class RtReflex {
     /** Clear swapchain-scoped state before the underlying swapchain is destroyed or recreated. */
     public void invalidateSwapchain() {
         sleepModeSwapchain = 0L;
+        nextPresentId = 0L;
+        activeFrameId = 0L;
+        activeFrameUnclaimed = false;
     }
 
     /**
@@ -167,6 +170,9 @@ public final class RtReflex {
             VkLatencySleepInfoNV sleepInfo = VkLatencySleepInfoNV.calloc(stack).sType$Default()
                     .signalSemaphore(timelineSemaphore).value(sleepCounter);
             int r = NVLowLatency2.vkLatencySleepNV(device, swapchain, sleepInfo);
+            if (r == VK10.VK_ERROR_DEVICE_LOST) {
+                VulkanDiagnostics.reportDeviceLost(device, "vkLatencySleepNV");
+            }
             if (r != VK10.VK_SUCCESS) {
                 throw new IllegalStateException("vkLatencySleepNV failed: " + r);
             }
@@ -175,6 +181,7 @@ public final class RtReflex {
                     .pSemaphores(stack.longs(timelineSemaphore)).pValues(stack.longs(sleepCounter));
             r = VK12.vkWaitSemaphores(device, waitInfo, SLEEP_WAIT_TIMEOUT_NS);
             if (r == VK10.VK_ERROR_DEVICE_LOST) {
+                VulkanDiagnostics.reportDeviceLost(device, "vkWaitSemaphores(reflex sleep)");
                 throw new IllegalStateException("vkWaitSemaphores returned VK_ERROR_DEVICE_LOST");
             }
             if (r != VK10.VK_SUCCESS) {
@@ -224,16 +231,24 @@ public final class RtReflex {
         }
     }
 
-    /** Device teardown: wait idle before destroying the timeline semaphore and reset all session state. */
+    /**
+     * Release the timeline semaphore and clear session state. Preserves {@code nextPresentId} because a
+     * mid-session RT teardown does not recreate the swapchain; only {@link #invalidateSwapchain()} resets
+     * per-swapchain present IDs.
+     */
     public void destroy(VkDevice device) {
         if (timelineSemaphore != 0L && device != null) {
-            VK10.vkDeviceWaitIdle(device);
+            RtContext ctx = RtContext.currentOrNull();
+            if (ctx != null && ctx.vk().address() == device.address()) {
+                ctx.waitIdle();
+            } else {
+                VK10.vkDeviceWaitIdle(device);
+            }
             VK10.vkDestroySemaphore(device, timelineSemaphore, null);
             timelineSemaphore = 0L;
         }
         sleepModeSwapchain = 0L;
         sleepCounter = 0L;
-        nextPresentId = 0L;
         activeFrameId = 0L;
         activeFrameUnclaimed = false;
         failed = false;

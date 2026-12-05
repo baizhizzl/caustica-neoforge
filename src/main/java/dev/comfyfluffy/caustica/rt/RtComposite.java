@@ -201,6 +201,8 @@ public final class RtComposite {
     // Set true once this frame recorded the world trace that produced the guide buffers. Gates DLSS-FG so an
     // interpolated frame never reprojects against guides left over from a frame that skipped RT.
     private boolean rtRenderedThisFrame;
+    // Set true once recordFrame has populated the current rrOutput and exposure image; cleared on resize/destroy.
+    private boolean exrSourceReady;
     // Captured before the first UI layer touches HDR, then retained through every generated frame.
     private RtImage fgHdrHudlessImage;
     private boolean fgHdrHudlessCaptured;
@@ -232,6 +234,7 @@ public final class RtComposite {
     private int fgInterpH = -1;
     private int fgInterpFormat = Integer.MIN_VALUE;
     private boolean fgReset = true;
+    private final Matrix4f fgClipToView = new Matrix4f();
     private final Matrix4f fgClipToPrev = new Matrix4f();
     private final Matrix4f fgPrevToClip = new Matrix4f();
     private final Matrix4f fgMatTmp = new Matrix4f();
@@ -362,7 +365,7 @@ public final class RtComposite {
         RtContext ctx = RtContext.currentOrNull();
         Minecraft mc = Minecraft.getInstance();
         if (!enabled() || failed || ctx == null || mc == null || mc.level == null
-                || rrOutput == null || exposure.image() == null
+                || !exrSourceReady || rrOutput == null || exposure.image() == null
                 || displayW <= 0 || displayH <= 0 || pendingGraphicsUse != null) {
             return null;
         }
@@ -959,15 +962,19 @@ public final class RtComposite {
             return;
         }
         ctx.waitIdle(); // resize is rare; no in-flight frame may use the old image/descriptor
+        exrSourceReady = false;
         if (displayImage != null) {
             displayImage.destroy();
+            displayImage = null;
         }
         if (hdrDisplayImage != null) {
             hdrDisplayImage.destroy();
+            hdrDisplayImage = null;
         }
         destroyBloomLevels();
         if (output != null) {
             output.destroy();
+            output = null;
         }
         if (continuationQueue != null) {
             continuationQueue.destroy();
@@ -983,10 +990,11 @@ public final class RtComposite {
         // than assuming a fixed ratio: different quality modes (and driver versions) use different
         // ratios, and DLSSD's own optimal-settings query is the source of truth for what it will accept.
         int[] optimal = rrEnabled ? RtDlssRr.INSTANCE.queryOptimalRenderSize(width, height) : null;
+        boolean effectiveRr = optimal != null && RtDlssRr.enabled();
         renderW = optimal != null ? optimal[0] : width;
         renderH = optimal != null ? optimal[1] : height;
-        renderSizeRrEnabled = rrEnabled;
-        renderSizeRrQuality = rrQuality;
+        renderSizeRrEnabled = effectiveRr;
+        renderSizeRrQuality = effectiveRr ? rrQuality : Integer.MIN_VALUE;
 
         // RT traces and DLSS-RR reconstruct scene-linear ACEScg in an HDR R16G16B16A16_SFLOAT target,
         // so radiance > 1 and wide-gamut colour survive to the display seam. displayImage stays
@@ -1453,6 +1461,7 @@ public final class RtComposite {
             RtEntities.INSTANCE.markGraphicsUse(frameEntities, graphicsUse);
             exposure.markStateReadbackUse(graphicsUse);
             rtRenderedThisFrame = true;
+            exrSourceReady = true;
         } finally {
             if (!executed) {
                 currentTlasHandle = 0L;
@@ -1762,6 +1771,7 @@ public final class RtComposite {
         }
         frameCaptured = false;
         rtRenderedThisFrame = false;
+        exrSourceReady = false;
         hdrWrittenThisFrame = false;
         pendingGraphicsUse = null;
         currentTlasHandle = 0L;
@@ -1950,6 +1960,7 @@ public final class RtComposite {
             if (fgHdrUiImage != null) {
                 ctx.waitIdle();
                 fgHdrUiImage.destroy();
+                fgHdrUiImage = null;
             }
             fgHdrUiImage = ctx.createStorageImage(hdrDisplayImage.width, hdrDisplayImage.height,
                     VK10.VK_FORMAT_R16G16B16A16_SFLOAT, "FG HDR resolved UI");
@@ -2039,6 +2050,7 @@ public final class RtComposite {
             if (sdrPresentImage != null) {
                 ctx.waitIdle();
                 sdrPresentImage.destroy();
+                sdrPresentImage = null;
             }
             sdrPresentImage = ctx.createStorageImage(swapW, swapH, VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
                     "RT SDR->PQ present image " + swapW + "x" + swapH);
@@ -2137,6 +2149,7 @@ public final class RtComposite {
             if (fgHdrHudlessImage != null) {
                 ctx.waitIdle();
                 fgHdrHudlessImage.destroy();
+                fgHdrHudlessImage = null;
             }
             fgHdrHudlessImage = ctx.createStorageImage(src.width, src.height, VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
                     "FG HDR hudless capture (PQ) " + src.width + "x" + src.height);
@@ -2191,6 +2204,7 @@ public final class RtComposite {
                 throw new IllegalStateException("DLSSG feature not ready (ensureFgFeature failed)");
             }
             ensureFgInterp(ctx, count, swapW, swapH, fmt);
+            fgClipToView.set(frameProjection).invert();
             // Current camera-relative point p_cur maps to previous camera-relative p_prev = p_cur + camDelta.
             // Both matrices are built from the unjittered view-projections; updateMotion() has already
             // advanced mvPrevProjView to the current frame, so the previous view-projection is mvPushMatrix.
@@ -2228,6 +2242,9 @@ public final class RtComposite {
 
         float fgJitterX = renderW > 0 ? (-2.0f * frameJitterX / renderW) : 0.0f;
         float fgJitterY = renderH > 0 ? (-2.0f * frameJitterY / renderH) : 0.0f;
+        // gMotion stores render-pixel deltas (prevPx - curPx); DLSS-G normalizes MVs into [-1, 1] UV deltas.
+        float fgMvScaleX = RtDlssFg.pixelToNormalizedMotionScale(renderW);
+        float fgMvScaleY = RtDlssFg.pixelToNormalizedMotionScale(renderH);
 
         VkCommandBuffer cmd = enc.allocateAndBeginTransientCommandBuffer();
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -2240,10 +2257,10 @@ public final class RtComposite {
                 hudlessView, hudlessImg, hudlessReady ? hudlessFmt : 0,
                 uiView, uiImg, uiReady ? hudlessFmt : 0,
                 out.view, out.image, fmt,
-                swapW, swapH, renderW, renderH, count, index, fgJitterX, fgJitterY, 1.0f, 1.0f,
+                swapW, swapH, renderW, renderH, count, index, fgJitterX, fgJitterY, fgMvScaleX, fgMvScaleY,
                 true /* depthInverted (reversed-Z) */, hdrBackbuffer /* colorBuffersHDR */,
                 true /* cameraMotionIncluded (in mvecs) */, fgReset,
-                fgClipToPrev, fgPrevToClip);
+                frameProjection, fgClipToView, fgClipToPrev, fgPrevToClip);
         if (VK10.vkEndCommandBuffer(cmd) != VK10.VK_SUCCESS) {
             throw new IllegalStateException("vkEndCommandBuffer(fg interpolate) failed");
         }
@@ -2268,9 +2285,17 @@ public final class RtComposite {
     }
 
     private void ensureFgInterp(RtContext ctx, int count, int w, int h, int fmt) {
-        if (fgInterp.length == count && fgInterpW == w && fgInterpH == h && fgInterpFormat == fmt
-                && (count == 0 || fgInterp[0] != null)) {
-            return;
+        if (fgInterp.length == count && fgInterpW == w && fgInterpH == h && fgInterpFormat == fmt) {
+            boolean allPresent = true;
+            for (RtImage img : fgInterp) {
+                if (img == null) {
+                    allPresent = false;
+                    break;
+                }
+            }
+            if (allPresent) {
+                return;
+            }
         }
         boolean hasExisting = false;
         for (RtImage img : fgInterp) {
@@ -2287,10 +2312,25 @@ public final class RtComposite {
                 img.destroy();
             }
         }
-        fgInterp = new RtImage[count];
-        for (int i = 0; i < count; i++) {
-            fgInterp[i] = ctx.createStorageImage(w, h, fmt, "FG interp " + i + " " + w + "x" + h);
+        fgInterp = new RtImage[0];
+        fgInterpW = -1;
+        fgInterpH = -1;
+        fgInterpFormat = Integer.MIN_VALUE;
+
+        RtImage[] created = new RtImage[count];
+        try {
+            for (int i = 0; i < count; i++) {
+                created[i] = ctx.createStorageImage(w, h, fmt, "FG interp " + i + " " + w + "x" + h);
+            }
+        } catch (Throwable t) {
+            for (RtImage img : created) {
+                if (img != null) {
+                    img.destroy();
+                }
+            }
+            throw t;
         }
+        fgInterp = created;
         fgInterpW = w;
         fgInterpH = h;
         fgInterpFormat = fmt;

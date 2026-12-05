@@ -125,7 +125,11 @@ final class RtGlowOutlineFeature implements RtOverlayFeature {
                     .attachment(MASK_FORMAT)
                     .push(MASK_PUSH_BYTES, VK10.VK_SHADER_STAGE_VERTEX_BIT | VK10.VK_SHADER_STAGE_FRAGMENT_BIT)
                     .build(ctx, "glow mask");
+        }
+        if (compositeSet == null) {
             compositeSet = RtOverlayPipelines.readOnlyImageSet(ctx, VK10.VK_SHADER_STAGE_FRAGMENT_BIT, "glow composite");
+        }
+        if (compositePipeline == null) {
             compositePipeline = new RtOverlayPipelines.Spec("overlay_composite/vertex.vert.spv", "overlay_composite/glow.frag.spv")
                     .blend(RtOverlayPipelines.Blend.ALPHA)
                     .attachment(RtWorldOverlay.TARGET_FORMAT)
@@ -136,6 +140,7 @@ final class RtGlowOutlineFeature implements RtOverlayFeature {
             if (maskImage != null) {
                 ctx.waitIdle();
                 maskImage.destroy();
+                maskImage = null;
             }
             maskImage = ctx.createStorageImage(width, height, MASK_FORMAT,
                     "glow outline mask " + width + "x" + height, VK10.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);

@@ -35,6 +35,8 @@ public final class RtDlssFg {
     private NgxLibrary lib;
     private MemorySegment feature = MemorySegment.NULL;
     private final Arena matrixScratchArena = Arena.ofAuto();
+    private final MemorySegment viewToClipScratch = matrixScratchArena.allocate(ValueLayout.JAVA_FLOAT, 16);
+    private final MemorySegment clipToViewScratch = matrixScratchArena.allocate(ValueLayout.JAVA_FLOAT, 16);
     private final MemorySegment clipToPrevScratch = matrixScratchArena.allocate(ValueLayout.JAVA_FLOAT, 16);
     private final MemorySegment prevToClipScratch = matrixScratchArena.allocate(ValueLayout.JAVA_FLOAT, 16);
     private boolean initialized;
@@ -208,13 +210,23 @@ public final class RtDlssFg {
     }
 
     /**
+     * Convert render-pixel motion vectors ({@code [-renderExtent, +renderExtent]}) into DLSS-G's
+     * normalized {@code [-1, 1]} UV delta range.
+     */
+    public static float pixelToNormalizedMotionScale(int renderExtent) {
+        return renderExtent > 0 ? 1.0f / renderExtent : 0.0f;
+    }
+
+    /**
      * Record one DLSSG evaluation: generate interpolated frame {@code multiFrameIndex} of
      * {@code multiFrameCount} from the final {@code backbuffer} + HW {@code depth} + {@code mvec} into
      * {@code outputInterp}. {@code hudless} (the main scene before the combined UI overlay) and {@code ui}
      * (premultiplied combined overlay: RT world overlays, hand/screen effects and GUI) help the driver avoid
      * ghosting/smearing screen-fixed content in the generated frame; both are optional — pass 0 handles
-     * (view/image/format) to skip, same as {@code outputReal}. Matrices are jitter-free (NGX left-multiply
-     * layout); pass {@code null} to leave one out. Returns false on failure.
+     * (view/image/format) to skip, same as {@code outputReal}. {@code mvScaleX}/{@code mvScaleY} normalize
+     * the motion vector texture into {@code [-1, 1]} UV deltas (use {@link #pixelToNormalizedMotionScale}
+     * for pixel-space motion vectors). Matrices are jitter-free (NGX left-multiply layout); pass
+     * {@code null} to leave one out. Returns false on failure.
      */
     public boolean evaluate(long cmd,
             long backbufferView, long backbufferImage, int backbufferFormat,
@@ -226,11 +238,14 @@ public final class RtDlssFg {
             int width, int height, int mvecDepthWidth, int mvecDepthHeight,
             int multiFrameCount, int multiFrameIndex, float jitterX, float jitterY, float mvScaleX, float mvScaleY,
             boolean depthInverted, boolean colorBuffersHDR, boolean cameraMotionIncluded, boolean reset,
+            Matrix4fc cameraViewToClip, Matrix4fc clipToCameraView,
             Matrix4fc clipToPrevClip, Matrix4fc prevClipToClip) {
         if (!isReady()) {
             return false;
         }
         try {
+            MemorySegment viewToClip = writeMatrixSegment(viewToClipScratch, cameraViewToClip);
+            MemorySegment clipToView = writeMatrixSegment(clipToViewScratch, clipToCameraView);
             MemorySegment clipToPrev = writeMatrixSegment(clipToPrevScratch, clipToPrevClip);
             MemorySegment prevToClip = writeMatrixSegment(prevToClipScratch, prevClipToClip);
             lib.setDlssgJitter(feature, jitterX, jitterY);
@@ -245,7 +260,7 @@ public final class RtDlssFg {
                     width, height, mvecDepthWidth, mvecDepthHeight,
                     multiFrameCount, multiFrameIndex, mvScaleX, mvScaleY,
                     depthInverted ? 1 : 0, colorBuffersHDR ? 1 : 0, cameraMotionIncluded ? 1 : 0, (reset || resetHistory) ? 1 : 0,
-                    MemorySegment.NULL, MemorySegment.NULL, clipToPrev, prevToClip);
+                    viewToClip, clipToView, clipToPrev, prevToClip);
             if (NgxRuntime.ngxFailed(rc)) {
                 throw new IllegalStateException("ngxshim_evaluate_dlssg failed: 0x" + Integer.toHexString(rc)
                         + " last=0x" + Integer.toHexString(lib.lastResult()));
@@ -262,7 +277,7 @@ public final class RtDlssFg {
     }
 
     /** Format a JOML matrix into NGX left-multiply (row-major) layout, or NULL for a null matrix. */
-    private static MemorySegment writeMatrixSegment(MemorySegment seg, Matrix4fc m) {
+    static MemorySegment writeMatrixSegment(MemorySegment seg, Matrix4fc m) {
         if (m == null) {
             return MemorySegment.NULL;
         }

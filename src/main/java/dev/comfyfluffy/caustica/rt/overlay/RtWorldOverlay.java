@@ -109,8 +109,10 @@ public final class RtWorldOverlay {
 
     private void ensureOverlayBuffer(RtContext ctx, int width, int height) {
         this.ctxRef = ctx;
-        if (uiCompositePipeline == null) {
+        if (uiCompositeSet == null) {
             uiCompositeSet = RtOverlayPipelines.readOnlyImageSet(ctx, VK10.VK_SHADER_STAGE_FRAGMENT_BIT, "world overlay UI composite");
+        }
+        if (uiCompositePipeline == null) {
             // PREMULTIPLIED_ALPHA, not ALPHA: overlayImage ends up holding premultiplied content once more
             // than one feature has drawn into it (see Blend.ALPHA's doc) — blending it into the shared UI
             // image with the straight-alpha recipe would double-multiply by alpha.
@@ -124,6 +126,7 @@ public final class RtWorldOverlay {
             if (overlayImage != null) {
                 ctx.waitIdle();
                 overlayImage.destroy();
+                overlayImage = null;
             }
             overlayImage = ctx.createStorageImage(width, height, TARGET_FORMAT,
                     "world overlay " + width + "x" + height, VK10.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
@@ -203,9 +206,13 @@ public final class RtWorldOverlay {
         for (RtOverlayFeature f : features) {
             f.destroy();
         }
-        if (uiCompositePipeline != null && ctxRef != null) {
-            uiCompositePipeline.destroy(ctxRef.vk());
-            uiCompositeSet.destroy(ctxRef.vk());
+        if (ctxRef != null) {
+            if (uiCompositePipeline != null) {
+                uiCompositePipeline.destroy(ctxRef.vk());
+            }
+            if (uiCompositeSet != null) {
+                uiCompositeSet.destroy(ctxRef.vk());
+            }
         }
         uiCompositePipeline = null;
         uiCompositeSet = null;

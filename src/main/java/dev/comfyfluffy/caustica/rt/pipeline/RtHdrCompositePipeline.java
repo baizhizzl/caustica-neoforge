@@ -60,6 +60,11 @@ public final class RtHdrCompositePipeline {
 
     public static RtHdrCompositePipeline create(RtContext ctx) {
         VkDevice vk = ctx.vk();
+        long dsl = 0L;
+        long pool = 0L;
+        long layout = 0L;
+        long module = 0L;
+        long pipeline = 0L;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkDescriptorSetLayoutBinding.Buffer binds = VkDescriptorSetLayoutBinding.calloc(HDR_COMPOSITE_BINDING_COUNT, stack);
             binds.get(HDR_COMPOSITE_OUTPUT).binding(HDR_COMPOSITE_OUTPUT).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
@@ -75,7 +80,7 @@ public final class RtHdrCompositePipeline {
             VkDescriptorSetLayoutCreateInfo dslci = VkDescriptorSetLayoutCreateInfo.calloc(stack).sType$Default().pBindings(binds);
             LongBuffer p = stack.mallocLong(1);
             check(VK10.vkCreateDescriptorSetLayout(vk, dslci, null, p), "vkCreateDescriptorSetLayout(hdr ui composite)");
-            long dsl = p.get(0);
+            dsl = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, dsl, "hdr ui composite descriptor set layout");
 
             VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(2, stack);
@@ -83,7 +88,7 @@ public final class RtHdrCompositePipeline {
             poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(SET_COUNT * 2);
             VkDescriptorPoolCreateInfo dpci = VkDescriptorPoolCreateInfo.calloc(stack).sType$Default().maxSets(SET_COUNT).pPoolSizes(poolSizes);
             check(VK10.vkCreateDescriptorPool(vk, dpci, null, p), "vkCreateDescriptorPool(hdr ui composite)");
-            long pool = p.get(0);
+            pool = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_POOL, pool, "hdr ui composite descriptor pool");
 
             VkDescriptorSetAllocateInfo dsai = VkDescriptorSetAllocateInfo.calloc(stack).sType$Default()
@@ -100,10 +105,10 @@ public final class RtHdrCompositePipeline {
             VkPipelineLayoutCreateInfo plci = VkPipelineLayoutCreateInfo.calloc(stack).sType$Default()
                     .pSetLayouts(stack.longs(dsl)).pPushConstantRanges(pushRange);
             check(VK10.vkCreatePipelineLayout(vk, plci, null, p), "vkCreatePipelineLayout(hdr ui composite)");
-            long layout = p.get(0);
+            layout = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_PIPELINE_LAYOUT, layout, "hdr ui composite pipeline layout");
 
-            long module = loadModule(vk, stack, "main.comp.spv");
+            module = loadModule(vk, stack, "main.comp.spv");
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_SHADER_MODULE, module, "hdr ui composite shader module");
             VkPipelineShaderStageCreateInfo stage = VkPipelineShaderStageCreateInfo.calloc(stack).sType$Default()
                     .stage(VK10.VK_SHADER_STAGE_COMPUTE_BIT).module(module).pName(stack.UTF8("main"));
@@ -112,10 +117,18 @@ public final class RtHdrCompositePipeline {
             LongBuffer pPipeline = stack.mallocLong(1);
             check(VK10.vkCreateComputePipelines(vk, VK10.VK_NULL_HANDLE, cpci, null, pPipeline),
                     "vkCreateComputePipelines(hdr ui composite)");
-            RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_PIPELINE, pPipeline.get(0), "hdr ui composite compute pipeline");
-            VK10.vkDestroyShaderModule(vk, module, null);
+            pipeline = pPipeline.get(0);
+            RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_PIPELINE, pipeline, "hdr ui composite compute pipeline");
 
-            return new RtHdrCompositePipeline(ctx, dsl, pool, sets, layout, pPipeline.get(0));
+            return new RtHdrCompositePipeline(ctx, dsl, pool, sets, layout, pipeline);
+        } catch (Throwable t) {
+            if (pipeline != 0L) VK10.vkDestroyPipeline(vk, pipeline, null);
+            if (layout != 0L) VK10.vkDestroyPipelineLayout(vk, layout, null);
+            if (pool != 0L) VK10.vkDestroyDescriptorPool(vk, pool, null);
+            if (dsl != 0L) VK10.vkDestroyDescriptorSetLayout(vk, dsl, null);
+            throw t;
+        } finally {
+            if (module != 0L) VK10.vkDestroyShaderModule(vk, module, null);
         }
     }
 
