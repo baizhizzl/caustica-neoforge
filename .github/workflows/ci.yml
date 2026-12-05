@@ -31,6 +31,7 @@ on:
       - "native/**"
       - "shaders/**"
       - "src/**"
+  workflow_call:
 
 permissions:
   contents: read

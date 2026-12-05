@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: caustica-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and test release
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - build
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+
+      - name: Download bundled jar
+        uses: actions/download-artifact@v4
+        with:
+          name: caustica-bundled-jar
+          path: dist
+
+      - name: Verify version and checksums
+        id: meta
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          mod_version="$(awk -F= '$1 == "mod_version" { print $2 }' gradle.properties | tr -d '\r')"
+          mc_version="$(awk -F= '$1 == "minecraft_version" { print $2 }' gradle.properties | tr -d '\r')"
+          archives_base="$(awk -F= '$1 == "archives_base_name" { print $2 }' gradle.properties | tr -d '\r')"
+
+          if [ "${version}" != "${mod_version}" ]; then
+            echo "Tag version (${version}) does not match gradle.properties mod_version (${mod_version})" >&2
+            exit 1
+          fi
+
+          jar_name="${archives_base}-${version}.jar"
+          if [ ! -f "dist/${jar_name}" ]; then
+            echo "Expected bundled jar dist/${jar_name} not found:" >&2
+            ls -la dist >&2
+            exit 1
+          fi
+
+          (cd dist && sha256sum -b "${jar_name}" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "mc_version=${mc_version}"
+            echo "jar_name=${jar_name}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Extract annotated tag release notes
+        id: notes
+        run: |
+          set -euo pipefail
+          tag="${{ steps.meta.outputs.tag }}"
+          git fetch --no-recurse-submodules --force origin "refs/tags/${tag}:refs/tags/${tag}"
+          obj_type="$(git for-each-ref --format='%(objecttype)' "refs/tags/${tag}")"
+          if [ "${obj_type}" = "tag" ]; then
+            git for-each-ref --format='%(contents)' "refs/tags/${tag}" > dist/notes.md
+            if grep -q '[^[:space:]]' dist/notes.md; then
+              echo "has_notes=true" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+          echo "has_notes=false" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.meta.outputs.tag }}"
+          title="Caustica NeoForge ${{ steps.meta.outputs.version }} — Minecraft ${{ steps.meta.outputs.mc_version }}"
+          jar_path="dist/${{ steps.meta.outputs.jar_name }}"
+          sums_path="dist/SHA256SUMS.txt"
+
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" "${jar_path}" "${sums_path}" --clobber
+            if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
+              gh release edit "${tag}" --title "${title}" --notes-file dist/notes.md --draft=false --latest
+            else
+              gh release edit "${tag}" --title "${title}" --draft=false --latest
+            fi
+          else
+            if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
+              gh release create "${tag}" "${jar_path}" "${sums_path}" \
+                --title "${title}" \
+                --notes-file dist/notes.md \
+                --latest
+            else
+              gh release create "${tag}" "${jar_path}" "${sums_path}" \
+                --title "${title}" \
+                --generate-notes \
+                --latest
+            fi
+          fi
