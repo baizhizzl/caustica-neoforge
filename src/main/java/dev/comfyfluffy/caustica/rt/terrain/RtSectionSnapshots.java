@@ -161,14 +161,25 @@ final class RtSectionSnapshots {
                 }
                 return state == null ? Blocks.AIR.defaultBlockState() : state;
             }
-            int index = (SectionPos.blockToSectionCoord(x) - minSectionX)
-                    + (SectionPos.blockToSectionCoord(y) - minSectionY) * 3
-                    + (SectionPos.blockToSectionCoord(z) - minSectionZ) * 9;
+            int index = sectionIndex(
+                    SectionPos.blockToSectionCoord(x) - minSectionX,
+                    SectionPos.blockToSectionCoord(y) - minSectionY,
+                    SectionPos.blockToSectionCoord(z) - minSectionZ);
+            if (index < 0) {
+                return Blocks.AIR.defaultBlockState();
+            }
             Object section = sections[index];
             if (section == AIR) {
                 return Blocks.AIR.defaultBlockState();
             }
             return ((PalettedContainer<BlockState>) section).get(x & 15, y & 15, z & 15);
+        }
+
+        static int sectionIndex(int dx, int dy, int dz) {
+            if ((dx | dy | dz) < 0 || dx >= 3 || dy >= 3 || dz >= 3) {
+                return -1;
+            }
+            return dx + dy * 3 + dz * 9;
         }
 
         @Override

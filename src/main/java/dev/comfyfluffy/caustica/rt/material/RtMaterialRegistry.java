@@ -111,7 +111,8 @@ public final class RtMaterialRegistry {
     private volatile int[] primFlagsTable = new int[0];
     private volatile int[] primAux0Table = new int[0];
 
-    private record EntityTemplate(RtMaterialDesc desc, RtBlockMaterials.Entry entry) {
+    private record EntityTemplate(RtMaterialDesc desc, RtBlockMaterials.Entry entry,
+                                  Float emissionStrengthOverride) {
     }
 
     /** Stable within one atlas epoch even if capture presents a different sprite wrapper instance. */
@@ -134,7 +135,7 @@ public final class RtMaterialRegistry {
         entityResources.sort(Comparator.comparing(Identifier::toString));
         RtBlockMaterials.Entry fallbackEntry = blockMaterials.entry(null);
 
-        // One pass per sprite computes both the raw average (translucent shadow filtering) and the
+        // One pass per sprite computes both the alpha-weighted average (translucent shadow filtering) and the
         // premultiplied-linear uniform emission summary; sprites are independent, so scan in parallel.
         Map<TextureAtlasSprite, SpriteStats> spriteStats = new ConcurrentHashMap<>();
         sprites.parallelStream().forEach(sprite -> spriteStats.put(sprite, computeSpriteStats(sprite)));
@@ -163,14 +164,44 @@ public final class RtMaterialRegistry {
             }
         }
         int waterId = headers.size();
-        add(headers, descriptions, grids, compileDesc(MODEL_WATER, 0, RtMaterials.Profile.WATER,
-                false, true, RtMaterialDesc.EmissionSummary.NONE), whiteAverage(), fallbackEntry, null);
+        add(headers, descriptions, grids, compileFluidSingletonDesc(MODEL_WATER, RtMaterials.Profile.WATER,
+                false, 0, RtMaterialDesc.EmissionSummary.NONE, null),
+                whiteAverage(), fallbackEntry, null);
+        TextureAtlasSprite lavaStillSprite = findSprite(sprites, "block/lava_still");
+        SpriteStats lavaStillStats = lavaStillSprite != null ? spriteStats.get(lavaStillSprite) : null;
         int lavaId = headers.size();
-        // Lava's fluid mesher assigns this singleton id (no sprite resolve), so its light color comes from
-        // the lava_still albedo grid, producing a mean-color area light.
-        add(headers, descriptions, grids, compileDesc(MODEL_OPAQUE, 0, RtMaterials.Profile.LAVA,
-                true, true, uniformWhiteSummary()), whiteAverage(), fallbackEntry,
-                albedoGridFor(sprites, spriteStats, "block/lava_still"));
+        // Fallback lava ID uses fallbackEntry (full-atlas (0,0,1,1) albedoUv) so unresolved fluid UVs
+        // never clamp into another sprite's tile; still/flow sprites resolve to their own per-sprite IDs below.
+        add(headers, descriptions, grids, compileFluidSingletonDesc(MODEL_OPAQUE, RtMaterials.Profile.LAVA,
+                true, 0, RtMaterialDesc.EmissionSummary.NONE, null),
+                whiteAverage(), fallbackEntry, lavaStillStats != null ? lavaStillStats.albedoGrid() : null);
+
+        IdentityHashMap<TextureAtlasSprite, Integer> waterIds = new IdentityHashMap<>(4);
+        for (String name : new String[]{"block/water_still", "block/water_flow"}) {
+            TextureAtlasSprite fluidSprite = findSprite(sprites, name);
+            if (fluidSprite == null) continue;
+            RtBlockMaterials.Entry entry = entriesBySprite.getOrDefault(fluidSprite, fallbackEntry);
+            RtMaterialOverrides.Rule override = findSpriteWideRule(overrides, fluidSprite);
+            int id = headers.size();
+            add(headers, descriptions, grids, compileFluidSingletonDesc(MODEL_WATER, RtMaterials.Profile.WATER,
+                    false, entry.features(), entry.emissionSummary(), override),
+                    whiteAverage(), entry, null);
+            waterIds.put(fluidSprite, id);
+        }
+        IdentityHashMap<TextureAtlasSprite, Integer> lavaIds = new IdentityHashMap<>(4);
+        for (String name : new String[]{"block/lava_still", "block/lava_flow"}) {
+            TextureAtlasSprite fluidSprite = findSprite(sprites, name);
+            if (fluidSprite == null) continue;
+            RtBlockMaterials.Entry entry = entriesBySprite.getOrDefault(fluidSprite, fallbackEntry);
+            RtMaterialOverrides.Rule override = findSpriteWideRule(overrides, fluidSprite);
+            SpriteStats stats = spriteStats.get(fluidSprite);
+            int id = headers.size();
+            add(headers, descriptions, grids, compileFluidSingletonDesc(MODEL_OPAQUE, RtMaterials.Profile.LAVA,
+                    true, entry.features(), entry.emissionSummary(), override),
+                    whiteAverage(), entry, stats != null ? stats.albedoGrid() : null);
+            lavaIds.put(fluidSprite, id);
+        }
+
         int nextEntityFallbackId = headers.size();
         add(headers, descriptions, grids, compileEntityDesc(0, true, RtMaterialDesc.EmissionSummary.NONE),
                 transparentWhiteAverage(), fallbackEntry, null);
@@ -252,16 +283,18 @@ public final class RtMaterialRegistry {
             RtBlockMaterials.Entry entry = entriesByResource.get(name);
             int features = entry.features() & (FEATURE_SPEC | FEATURE_NORMAL);
             RtMaterialDesc desc = compileEntityDesc(features, false, entry.emissionSummary());
+            Float emissionStrengthOverride = null;
             for (RtMaterialOverrides.Rule rule : overrides.rules()) {
                 if (!rule.matchesEntity(name)) continue;
                 desc = rule.apply(desc);
+                emissionStrengthOverride = rule.emissionStrengthCdM2();
                 entityMatchedOverrides.add(rule);
                 break;
             }
             int id = headers.size();
             add(headers, descriptions, grids, desc, transparentWhiteAverage(), entry, null);
             nextEntityTextureIds.put(name, id);
-            nextEntityTemplates.put(name, new EntityTemplate(desc, entry));
+            nextEntityTemplates.put(name, new EntityTemplate(desc, entry, emissionStrengthOverride));
         }
 
         // Full entity textures have fixed [0,1] UVs and receive IDs above. Atlas sprites need a second,
@@ -311,7 +344,8 @@ public final class RtMaterialRegistry {
                         compiled.rule.source(), compiled.rule.sprite());
             }
         }
-        Snapshot next = new Snapshot(epoch, Collections.unmodifiableMap(ids), fallbackVariants, waterId, lavaId,
+        Snapshot next = new Snapshot(epoch, Collections.unmodifiableMap(ids), fallbackVariants,
+                waterId, lavaId, Collections.unmodifiableMap(waterIds), Collections.unmodifiableMap(lavaIds),
                 List.copyOf(descriptions), Collections.unmodifiableList(new ArrayList<>(grids)), frozenOverrides);
         entityTextureIds = Collections.unmodifiableMap(nextEntityTextureIds);
         entityTemplates = Collections.unmodifiableMap(nextEntityTemplates);
@@ -463,7 +497,9 @@ public final class RtMaterialRegistry {
             throw new IllegalStateException("RT entity material header reserve exhausted");
         }
         int id = nextDynamicId++;
-        RtMaterialDesc desc = emitting ? compileEntityEmissiveDesc(template.desc()) : template.desc();
+        RtMaterialDesc desc = emitting
+                ? compileEntityEmissiveDesc(template.desc(), template.emissionStrengthOverride())
+                : template.desc();
         MaterialHeaderData header = header(desc, transparentWhiteAverage(), template.entry(),
                 sprite.getU0(), sprite.getV0(),
                 RtBlockMaterials.inverseExtent(sprite.getU1() - sprite.getU0()),
@@ -583,17 +619,32 @@ public final class RtMaterialRegistry {
                 1.0f, 0.0f, emissionSource, emissionStrength, emissionSummary);
     }
 
-    /** Neutral entity material whose whole surface emits at the look-package baseline. */
-    private static RtMaterialDesc compileEntityEmissiveDesc(RtMaterialDesc base) {
+    /** Fluid singleton material descriptor inheriting block-sprite LabPBR maps and sprite-wide overrides. */
+    static RtMaterialDesc compileFluidSingletonDesc(int model, RtMaterials.Profile profile, boolean emitting,
+                                                    int entryFeatures, RtMaterialDesc.EmissionSummary entrySummary,
+                                                    RtMaterialOverrides.Rule spriteWideOverride) {
+        int features = entryFeatures & (FEATURE_SPEC | FEATURE_NORMAL);
+        boolean neutral = features == 0;
+        RtMaterialDesc.EmissionSummary summary = (features & FEATURE_SPEC) != 0
+                ? entrySummary
+                : (emitting ? uniformWhiteSummary() : RtMaterialDesc.EmissionSummary.NONE);
+        RtMaterialDesc desc = compileDesc(model, features, profile, emitting, neutral, summary);
+        return spriteWideOverride != null ? spriteWideOverride.apply(desc) : desc;
+    }
+
+    /** Entity material whose whole surface emits at the matched override luminance or look-package baseline. */
+    static RtMaterialDesc compileEntityEmissiveDesc(RtMaterialDesc base, Float emissionStrengthOverride) {
         int features = base.features() & ~FEATURE_HEURISTIC_EMISSION;
+        float strength = emissionStrengthOverride != null
+                ? emissionStrengthOverride : defaultEmissionLuminanceCdM2();
         return new RtMaterialDesc(base.model(), base.source(), features, base.roughness(), base.metalness(),
                 base.ior(), base.transmission(),
-                RtMaterialDesc.EmissionSource.STATE_UNIFORM, defaultEmissionLuminanceCdM2(),
+                RtMaterialDesc.EmissionSource.STATE_UNIFORM, strength,
                 RtMaterialDesc.EmissionSummary.UNIFORM);
     }
 
     private static RtMaterialDesc compileEntityEmissiveDesc() {
-        return compileEntityEmissiveDesc(compileEntityDesc(0, true, RtMaterialDesc.EmissionSummary.NONE));
+        return compileEntityEmissiveDesc(compileEntityDesc(0, true, RtMaterialDesc.EmissionSummary.NONE), null);
     }
 
     private static void add(List<MaterialHeaderData> headers, List<RtMaterialDesc> descriptions,
@@ -618,23 +669,32 @@ public final class RtMaterialRegistry {
         };
     }
 
-    /** The whole-sprite albedo grid of a named block sprite (uniform-emitter light color), or null. */
-    private static RtEmissionGrid albedoGridFor(List<TextureAtlasSprite> sprites,
-                                                Map<TextureAtlasSprite, SpriteStats> spriteStats,
-                                                String name) {
+    private static TextureAtlasSprite findSprite(List<TextureAtlasSprite> sprites, String name) {
         Identifier id = Identifier.withDefaultNamespace(name);
         for (TextureAtlasSprite sprite : sprites) {
             if (sprite.contents().name().equals(id)) {
-                SpriteStats stats = spriteStats.get(sprite);
-                return stats != null ? stats.albedoGrid() : null;
+                return sprite;
             }
         }
         return null;
     }
 
-    private static MaterialHeaderData header(RtMaterialDesc desc, float[] average,
-                                             RtBlockMaterials.Entry entry, float albedoU, float albedoV,
-                                             float albedoInvDu, float albedoInvDv) {
+    private static RtMaterialOverrides.Rule findSpriteWideRule(RtMaterialOverrides overrides,
+                                                               TextureAtlasSprite sprite) {
+        if (sprite == null) {
+            return null;
+        }
+        for (RtMaterialOverrides.Rule rule : overrides.rules()) {
+            if (rule.block() == null && rule.matchesSprite(sprite)) {
+                return rule;
+            }
+        }
+        return null;
+    }
+
+    static MaterialHeaderData header(RtMaterialDesc desc, float[] average,
+                                     RtBlockMaterials.Entry entry, float albedoU, float albedoV,
+                                     float albedoInvDu, float albedoInvDv) {
         int packedFeatures = desc.features() | (entry.maxLod() << MAX_LOD_SHIFT);
         // Packed unconditionally (0 for non-emissive materials): the shader multiplies surface.emission
         // by this every time, regardless of source, so the package baseline needs no shader copy.
@@ -661,9 +721,27 @@ public final class RtMaterialRegistry {
     }
 
     /**
-     * Per-sprite compile inputs gathered in a single pixel pass: the linear-RGB average RGBA (for the
-     * translucent shadow-filter / average albedo input) and the premultiplied-linear uniform emission summary
-     * used when a state emits light but no per-texel mask was compiled.
+     * Alpha-weighted mean linear RGB plus unweighted mean alpha from premultiplied linear sums.
+     * Transparent pixels (alpha == 0) carry no optical colourant and must not darken shadow transmission.
+     */
+    static float[] alphaWeightedAverage(double premulR, double premulG, double premulB,
+                                        double totalAlpha, int pixelCount) {
+        if (pixelCount <= 0 || totalAlpha <= 0.0) {
+            return transparentWhiteAverage();
+        }
+        double invAlpha = 1.0 / totalAlpha;
+        return new float[]{
+                (float) (premulR * invAlpha),
+                (float) (premulG * invAlpha),
+                (float) (premulB * invAlpha),
+                (float) (totalAlpha / pixelCount)
+        };
+    }
+
+    /**
+     * Per-sprite compile inputs gathered in a single pixel pass: the alpha-weighted linear-RGB average RGBA
+     * (for the translucent shadow-filter / average albedo input) and the premultiplied-linear uniform
+     * emission summary used when a state emits light but no per-texel mask was compiled.
      */
     private record SpriteStats(float[] average, RtMaterialDesc.EmissionSummary uniformSummary,
                                RtEmissionGrid albedoGrid) {
@@ -677,7 +755,6 @@ public final class RtMaterialRegistry {
         int height = contents.height();
         NativeImage image = ((SpriteContentsAccessor) contents).caustica$originalImage();
         if (image == null || width <= 0 || height <= 0) return SpriteStats.NEUTRAL;
-        double avgR = 0.0, avgG = 0.0, avgB = 0.0;
         long sa = 0L;
         double lr = 0.0, lg = 0.0, lb = 0.0;
         int covered = 0;
@@ -691,9 +768,6 @@ public final class RtMaterialRegistry {
                 float linR = RtMaterialTextureData.srgbToLinear(ARGB.red(pixel));
                 float linG = RtMaterialTextureData.srgbToLinear(ARGB.green(pixel));
                 float linB = RtMaterialTextureData.srgbToLinear(ARGB.blue(pixel));
-                avgR += linR;
-                avgG += linG;
-                avgB += linB;
                 sa += a;
                 float alpha = a / 255.0f;
                 float plr = linR * alpha;
@@ -706,8 +780,9 @@ public final class RtMaterialRegistry {
                 if (a > 1) covered++;
             }
         }
-        float inv = 1.0f / (width * (float) height);
-        float[] average = {(float) (avgR * inv), (float) (avgG * inv), (float) (avgB * inv), sa * (inv / 255.0f)};
+        int pixels = width * height;
+        float inv = 1.0f / pixels;
+        float[] average = alphaWeightedAverage(lr, lg, lb, sa / 255.0, pixels);
         double luminance = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
         RtMaterialDesc.EmissionSummary uniform = luminance <= 0.0
                 ? RtMaterialDesc.EmissionSummary.NONE
@@ -741,21 +816,34 @@ public final class RtMaterialRegistry {
         private final int[] fallbackVariants;
         private final int waterId;
         private final int lavaId;
+        private final Map<TextureAtlasSprite, Integer> waterIds;
+        private final Map<TextureAtlasSprite, Integer> lavaIds;
         private final List<RtMaterialDesc> descriptions;
         private final List<RtEmissionGrid> grids;
         private final List<CompiledOverride> overrides;
 
         private Snapshot(long epoch, Map<TextureAtlasSprite, int[]> ids, int[] fallbackVariants,
-                         int waterId, int lavaId, List<RtMaterialDesc> descriptions,
+                         int waterId, int lavaId, Map<TextureAtlasSprite, Integer> waterIds,
+                         Map<TextureAtlasSprite, Integer> lavaIds, List<RtMaterialDesc> descriptions,
                          List<RtEmissionGrid> grids, List<CompiledOverride> overrides) {
             this.epoch = epoch;
             this.ids = ids;
             this.fallbackVariants = fallbackVariants;
             this.waterId = waterId;
             this.lavaId = lavaId;
+            this.waterIds = waterIds;
+            this.lavaIds = lavaIds;
             this.descriptions = descriptions;
             this.grids = grids;
             this.overrides = overrides;
+        }
+
+        static Snapshot forFluidTest(int waterId, int lavaId,
+                                     Map<TextureAtlasSprite, Integer> waterIds,
+                                     Map<TextureAtlasSprite, Integer> lavaIds) {
+            int[] fallback = new int[SPRITE_PROFILES.length * MODEL_VARIANTS * EMISSION_VARIANTS];
+            return new Snapshot(1L, Map.of(), fallback, waterId, lavaId,
+                    waterIds, lavaIds, List.of(), List.of(), List.of());
         }
 
         public long epoch() {
@@ -767,6 +855,28 @@ public final class RtMaterialRegistry {
         }
 
         public int lavaId() {
+            return lavaId;
+        }
+
+        /** Resolve a water quad's stitched sprite (still vs flow) to its per-sprite ID, or fallback {@link #waterId()}. */
+        public int resolveWater(TextureAtlasSprite sprite) {
+            if (sprite != null) {
+                Integer id = waterIds.get(sprite);
+                if (id != null) {
+                    return id;
+                }
+            }
+            return waterId;
+        }
+
+        /** Resolve a lava quad's stitched sprite (still vs flow) to its per-sprite ID, or fallback {@link #lavaId()}. */
+        public int resolveLava(TextureAtlasSprite sprite) {
+            if (sprite != null) {
+                Integer id = lavaIds.get(sprite);
+                if (id != null) {
+                    return id;
+                }
+            }
             return lavaId;
         }
 

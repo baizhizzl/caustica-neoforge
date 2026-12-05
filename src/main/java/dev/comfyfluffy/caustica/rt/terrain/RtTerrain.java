@@ -130,6 +130,10 @@ public final class RtTerrain {
     private final Object dirtyLock = new Object();
     private final LongOpenHashSet dirty = new LongOpenHashSet(); // edited sections to re-extract
     private final LongArrayList dirtyDrain = new LongArrayList();
+    private final LongOpenHashSet dirtyChunkReplaces = new LongOpenHashSet();
+    private final LongArrayList dirtyChunkReplaceDrain = new LongArrayList();
+    private final LongOpenHashSet dirtyBiomeReplaces = new LongOpenHashSet();
+    private final LongArrayList dirtyBiomeReplaceDrain = new LongArrayList();
     private final ArrayList<DirtyEvent> dirtyEvents = new ArrayList<>();
     private final ArrayList<DirtyEvent> dirtyEventDrain = new ArrayList<>();
     // Persistent desired window and queued work. The expensive section window is rebuilt only when the
@@ -368,6 +372,37 @@ public final class RtTerrain {
     }
 
     /**
+     * Invalidate cached snapshots and schedule rebuilds after a full chunk packet replaces an already-loaded
+     * chunk column at {@code (chunkX, chunkZ)}. Resident neighbouring columns also re-extract so border
+     * face culling and fluid surface heights stay seamless. Thread-safe.
+     */
+    public static void markChunkReplaced(int chunkX, int chunkZ) {
+        RtTerrain terrain = INSTANCE;
+        if (!terrain.ready || !RtComposite.enabled()) {
+            return;
+        }
+        synchronized (terrain.dirtyLock) {
+            terrain.dirtyChunkReplaces.add(columnKey(chunkX, chunkZ));
+            terrain.dirtyPending = true;
+        }
+    }
+
+    /**
+     * Invalidate cached snapshots and schedule rebuilds for resident sections affected by a biome packet
+     * update in {@code (chunkX, chunkZ)}, including the 1-chunk biome-blend neighbourhood. Thread-safe.
+     */
+    public static void markChunkBiomesReplaced(int chunkX, int chunkZ) {
+        RtTerrain terrain = INSTANCE;
+        if (!terrain.ready || !RtComposite.enabled()) {
+            return;
+        }
+        synchronized (terrain.dirtyLock) {
+            terrain.dirtyBiomeReplaces.add(columnKey(chunkX, chunkZ));
+            terrain.dirtyPending = true;
+        }
+    }
+
+    /**
      * Request a full residency clear, applied on the next render-frame streaming pass or {@link #tick}
      * (render thread, where the RT context is available). Triggered by
      * {@link net.minecraft.client.renderer.extract.LevelExtractor#allChanged()} (dimension change via
@@ -443,9 +478,21 @@ public final class RtTerrain {
                     handleDirtySection(key, NO_DIRTY_GROUP);
                 }
             }
+            if (!dirtyChunkReplaceDrain.isEmpty()) {
+                for (LongIterator it = dirtyChunkReplaceDrain.iterator(); it.hasNext(); ) {
+                    long column = it.nextLong();
+                    handleChunkReplaced(columnX(column), columnZ(column), loY, hiY);
+                }
+            }
+            if (!dirtyBiomeReplaceDrain.isEmpty()) {
+                for (LongIterator it = dirtyBiomeReplaceDrain.iterator(); it.hasNext(); ) {
+                    long column = it.nextLong();
+                    handleChunkBiomesReplaced(columnX(column), columnZ(column), loY, hiY);
+                }
+            }
             if (!dirtyEventDrain.isEmpty()) {
                 for (DirtyEvent event : dirtyEventDrain) {
-                    handleDirtyEvent(event);
+                    handleDirtyEvent(chunkSource, event);
                 }
             }
         }
@@ -482,16 +529,18 @@ public final class RtTerrain {
         if (level == null || mc.player == null) {
             return;
         }
-        if (reextract.isEmpty() && missing.isEmpty()
+        int pbx = mc.player.getBlockX();
+        int pby = mc.player.getBlockY();
+        int pbz = mc.player.getBlockZ();
+        boolean needsRebase = shouldRebase(pbx, pby, pbz);
+        if (!needsRebase
+                && reextract.isEmpty() && missing.isEmpty()
                 && completedBuilds.isEmpty()
                 && !lightGrid.hasCompletions()
                 && !lightHierarchyDirty
                 && removed.isEmpty() && prepared.isEmpty()) {
             return;
         }
-        int pbx = mc.player.getBlockX();
-        int pby = mc.player.getBlockY();
-        int pbz = mc.player.getBlockZ();
         int pcx = pbx >> 4, pcz = pbz >> 4, psy = pby >> 4;
 
         ClientChunkCache chunkSource = level.getChunkSource();
@@ -501,7 +550,7 @@ public final class RtTerrain {
             drainCompletedBuilds(ctx, prepared, removed, completionResultsPerPass());
         }
 
-        if (!removed.isEmpty() || !prepared.isEmpty()) {
+        if (needsRebase || !removed.isEmpty() || !prepared.isEmpty()) {
             try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("terrain.publish")) {
                 applyBuildChanges(ctx, prepared, removed, shouldRebase(pbx, pby, pbz), pbx, pby, pbz);
                 removed.clear();
@@ -701,10 +750,47 @@ public final class RtTerrain {
         removeCompletedGroupsNotIn(desired);
     }
 
-    private void handleDirtyEvent(DirtyEvent event) {
+    private void handleChunkReplaced(int cx, int cz, int loY, int hiY) {
+        for (int sy = loY; sy <= hiY; sy++) {
+            handleDirtySection(sectionKey(cx, sy, cz), NO_DIRTY_GROUP);
+        }
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (dx == 0 && dz == 0) {
+                    continue;
+                }
+                int nx = cx + dx;
+                int nz = cz + dz;
+                for (int sy = loY; sy <= hiY; sy++) {
+                    long key = sectionKey(nx, sy, nz);
+                    if (resident.containsKey(key) || inFlight.containsKey(key)) {
+                        handleDirtySection(key, NO_DIRTY_GROUP);
+                    }
+                }
+            }
+        }
+    }
+
+    private void handleChunkBiomesReplaced(int cx, int cz, int loY, int hiY) {
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                int nx = cx + dx;
+                int nz = cz + dz;
+                for (int sy = loY; sy <= hiY; sy++) {
+                    long key = sectionKey(nx, sy, nz);
+                    snapshots.invalidate(key);
+                    if (resident.containsKey(key) || inFlight.containsKey(key)) {
+                        handleDirtySection(key, NO_DIRTY_GROUP);
+                    }
+                }
+            }
+        }
+    }
+
+    private void handleDirtyEvent(ClientChunkCache chunkSource, DirtyEvent event) {
         int groupMembers = 0;
         for (LongIterator it = event.keys().iterator(); it.hasNext(); ) {
-            if (canGroupDirtySection(it.nextLong())) {
+            if (canGroupDirtySection(chunkSource, it.nextLong())) {
                 groupMembers++;
             }
         }
@@ -719,15 +805,20 @@ public final class RtTerrain {
             long key = it.nextLong();
             long memberGroup = groupId != NO_DIRTY_GROUP
                     && dirtyGroups.containsKey(groupId)
-                    && canGroupDirtySection(key) ? groupId : NO_DIRTY_GROUP;
+                    && canGroupDirtySection(chunkSource, key) ? groupId : NO_DIRTY_GROUP;
             if (!handleDirtySection(key, memberGroup) && memberGroup != NO_DIRTY_GROUP) {
                 cancelDirtyGroup(memberGroup);
             }
         }
     }
 
-    private boolean canGroupDirtySection(long key) {
-        return desired.contains(key) && (resident.containsKey(key) || empty.contains(key));
+    private boolean canGroupDirtySection(ClientChunkCache chunkSource, long key) {
+        return canGroupDirtySection(desired.contains(key), resident.containsKey(key) || empty.contains(key),
+                neighborChunksReady(chunkSource, sectionX(key), sectionZ(key)));
+    }
+
+    static boolean canGroupDirtySection(boolean isDesired, boolean tracked, boolean neighborsReady) {
+        return isDesired && tracked && neighborsReady;
     }
 
     private boolean handleDirtySection(long key, long dirtyGroup) {
@@ -912,6 +1003,8 @@ public final class RtTerrain {
 
     private void drainDirty() {
         dirtyDrain.clear();
+        dirtyChunkReplaceDrain.clear();
+        dirtyBiomeReplaceDrain.clear();
         dirtyEventDrain.clear();
         if (!dirtyPending) {
             return;
@@ -920,8 +1013,16 @@ public final class RtTerrain {
             for (LongIterator it = dirty.iterator(); it.hasNext(); ) {
                 dirtyDrain.add(it.nextLong());
             }
+            for (LongIterator it = dirtyChunkReplaces.iterator(); it.hasNext(); ) {
+                dirtyChunkReplaceDrain.add(it.nextLong());
+            }
+            for (LongIterator it = dirtyBiomeReplaces.iterator(); it.hasNext(); ) {
+                dirtyBiomeReplaceDrain.add(it.nextLong());
+            }
             dirtyEventDrain.addAll(dirtyEvents);
             dirty.clear();
+            dirtyChunkReplaces.clear();
+            dirtyBiomeReplaces.clear();
             dirtyEvents.clear();
             dirtyPending = false;
         }
@@ -1005,6 +1106,7 @@ public final class RtTerrain {
             int sx = sectionX(key);
             int sz = sectionZ(key);
             if (!neighborChunksReady(chunkSource, sx, sz)) {
+                clearQueuedGroup(key, true);
                 continue; // stays queued; dispatched once the neighbours load
             }
             removeMissing(key);
@@ -1081,6 +1183,7 @@ public final class RtTerrain {
             int sx = g.sx >> 4;
             int sz = g.sz >> 4;
             if (!neighborChunksReady(chunkSource, sx, sz)) {
+                clearQueuedGroup(key, true);
                 i++;
                 continue;
             }
@@ -1497,8 +1600,13 @@ public final class RtTerrain {
         RtContext ctx = RtContext.currentOrNull();
         if (ctx == null) {
             RtSectionBuilder.destroy(ps);
-        } else {
+            return;
+        }
+        try {
             ctx.gpuExecutor().retireUnpublished(() -> RtSectionBuilder.destroy(ps));
+        } catch (IllegalStateException ignored) {
+            // The GPU executor has already failed or stopped; this unpublished section has no live GPU readers.
+            RtSectionBuilder.destroy(ps);
         }
     }
 
@@ -1555,10 +1663,17 @@ public final class RtTerrain {
     }
 
     private boolean shouldRebase(int rbx, int rby, int rbz) {
-        return !ready || table.buffer == null || table.instances == null
-                || Math.abs(rbx - blockX) > rebaseDistanceBlocks()
-                || Math.abs(rby - blockY) > rebaseDistanceBlocks()
-                || Math.abs(rbz - blockZ) > rebaseDistanceBlocks();
+        return shouldRebase(ready, table.buffer != null && table.instances != null,
+                blockX, blockY, blockZ, rbx, rby, rbz, rebaseDistanceBlocks());
+    }
+
+    static boolean shouldRebase(boolean ready, boolean tableReady,
+                                int blockX, int blockY, int blockZ,
+                                int rbx, int rby, int rbz, int rebaseDistance) {
+        return !ready || !tableReady
+                || Math.abs(rbx - blockX) > rebaseDistance
+                || Math.abs(rby - blockY) > rebaseDistance
+                || Math.abs(rbz - blockZ) > rebaseDistance;
     }
 
     private void applyBuildChanges(RtContext ctx, List<PreparedSection> prepared, List<SectionGeom> removed,
@@ -1647,6 +1762,11 @@ public final class RtTerrain {
             for (SectionGeom g : this.removed) {
                 g.instanceIndex = -1;
                 g.slot = -1;
+            }
+            if (rebase) {
+                blockX = rbx;
+                blockY = rby;
+                blockZ = rbz;
             }
             // Zero resident sections (e.g. every section just evicted on a respawn) is a transient
             // streaming state, not "no world" — keep tracing (sky/entities only) instead of handing the
@@ -1776,10 +1896,14 @@ public final class RtTerrain {
         snapshots.clear();
         synchronized (dirtyLock) {
             dirty.clear(); // any pending re-extract keys refer to the old world/coords — drop them
+            dirtyChunkReplaces.clear();
+            dirtyBiomeReplaces.clear();
             dirtyEvents.clear();
             dirtyPending = false;
         }
         dirtyDrain.clear();
+        dirtyChunkReplaceDrain.clear();
+        dirtyBiomeReplaceDrain.clear();
         dirtyEventDrain.clear();
         desired.clear();
         desiredColumns.clear();
@@ -1877,10 +2001,14 @@ public final class RtTerrain {
         snapshots.clear();
         synchronized (dirtyLock) {
             dirty.clear();
+            dirtyChunkReplaces.clear();
+            dirtyBiomeReplaces.clear();
             dirtyEvents.clear();
             dirtyPending = false;
         }
         dirtyDrain.clear();
+        dirtyChunkReplaceDrain.clear();
+        dirtyBiomeReplaceDrain.clear();
         dirtyEventDrain.clear();
         desired.clear();
         desiredColumns.clear();
@@ -1917,6 +2045,14 @@ public final class RtTerrain {
             ctx.gpuExecutor().retireUnpublished(() -> destroyDetachedPrepared(oldPrepared));
         }
 
+        // Sync the rebase origin to the player's current block immediately so entities, particles,
+        // dynamic lights, and camera offsets stay near zero while the new window streams in.
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) {
+            blockX = mc.player.getBlockX();
+            blockY = mc.player.getBlockY();
+            blockZ = mc.player.getBlockZ();
+        }
         // Keep the RT seam alive as an empty world while the new desired window begins filling.
         ensureEmptyTableReady(ctx);
     }

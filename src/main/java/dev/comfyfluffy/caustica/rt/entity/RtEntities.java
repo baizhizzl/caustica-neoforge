@@ -326,6 +326,8 @@ public final class RtEntities {
         RtBuffer geometry;                       // packed positions / indices / UVs / primitive data
         long indexAddr, uvAddr, primAddr;
         int[] bucketTris;
+        int[] texSlots;                          // distinct non-zero bindless albedo slots in geometry prims
+        long[] texSlotGens;                      // RtEntityTextures generation for each slot at build time
         int bx, by, bz;                          // block position (drives the per-frame instance transform)
         long meshHash;                           // hash of the captured mesh — rebuild only when it changes
         long lastSeen;                           // last frame this BE was in the scan window — for eviction
@@ -1303,12 +1305,18 @@ public final class RtEntities {
             entry.lastSeen = now;
         }
         long hash = capture.meshHash();
+        boolean texturesValid = entry != null && areBeTexturesValid(entry);
         float[] disp = null; // static unless the mesh changed this frame (chest lid / spawner animation)
-        if (entry == null || entry.meshHash != hash) {
-            // Geometry changed (or new BE) → rebuild, but only within this frame's budget. Over budget: keep
-            // showing the previous geometry; a brand-new BE simply pops in over the next frames.
+        if (entry == null || !texturesValid || entry.meshHash != hash) {
+            // Geometry or referenced texture slots changed (or new BE) → rebuild within this frame's budget.
             if (beBuildsThisFrame >= beBuildsPerFrame()) {
                 if (entry == null) {
+                    return false;
+                }
+                if (!texturesValid) {
+                    // Never emit a cached BE referencing a closed or recycled bindless texture slot.
+                    retireBe(ctx, entry);
+                    beCache.remove(key);
                     return false;
                 }
                 candidate.preparedEntry = entry; // over budget: keep last geometry, no MV
@@ -1335,8 +1343,62 @@ public final class RtEntities {
         return true;
     }
 
+    private static boolean areBeTexturesValid(BeEntry entry) {
+        int[] slots = entry.texSlots;
+        if (slots == null || slots.length == 0) {
+            return true;
+        }
+        long[] gens = entry.texSlotGens;
+        for (int i = 0; i < slots.length; i++) {
+            if (!RtEntityTextures.INSTANCE.isSlotValid(slots[i], gens[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void recordBeTextureSlots(BeEntry entry, FloatArrayList prim) {
+        int count = prim.size();
+        float[] elements = prim.elements();
+        int[] slots = null;
+        int distinct = 0;
+        for (int i = 7; i < count; i += 12) {
+            int slot = Math.round(elements[i]);
+            if (slot <= 0) {
+                continue;
+            }
+            boolean seen = false;
+            for (int j = 0; j < distinct; j++) {
+                if (slots[j] == slot) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) {
+                continue;
+            }
+            if (slots == null) {
+                slots = new int[4];
+            } else if (distinct == slots.length) {
+                slots = java.util.Arrays.copyOf(slots, slots.length * 2);
+            }
+            slots[distinct++] = slot;
+        }
+        if (distinct == 0) {
+            return;
+        }
+        int[] exactSlots = distinct == slots.length ? slots : java.util.Arrays.copyOf(slots, distinct);
+        long[] gens = new long[distinct];
+        for (int i = 0; i < distinct; i++) {
+            gens[i] = RtEntityTextures.INSTANCE.slotGeneration(exactSlots[i]);
+        }
+        entry.texSlots = exactSlots;
+        entry.texSlotGens = gens;
+    }
+
     private static boolean canSkipBlockEntityExtract(BeEntry entry, BlockEntity be) {
-        if (entry == null || !entry.staticEligible || entry.beRef != be || entry.blockState != be.getBlockState()) {
+        if (entry == null || !entry.staticEligible || entry.beRef != be || entry.blockState != be.getBlockState()
+                || !areBeTexturesValid(entry)) {
             return false;
         }
         Class<?> cls = be.getClass();
@@ -1429,6 +1491,7 @@ public final class RtEntities {
         e.uvAddr = uvAddr;
         e.primAddr = primAddr;
         e.bucketTris = packed.copyBucketTris();
+        recordBeTextureSlots(e, capture.prim);
         e.bx = p.getX();
         e.by = p.getY();
         e.bz = p.getZ();

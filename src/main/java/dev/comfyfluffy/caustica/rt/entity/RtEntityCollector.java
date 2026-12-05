@@ -103,9 +103,8 @@ public final class RtEntityCollector implements SubmitNodeCollector {
     private boolean emittedBlockDynamicTintsLoaded;
     private float emittedBlockOffsetX, emittedBlockOffsetY, emittedBlockOffsetZ;
     private final RandomSource emittedBlockRandom = RandomSource.create();
-    // Set by order(int) for the very next submitModel call (banner/shield pattern-layer stacking), then
-    // consumed. Baked-quad paths (addQuad) don't use ordering and always reset the capture's order to 0.
-    private int pendingOrder;
+    private static final int CACHED_ORDER_LIMIT = 16;
+    private final OrderedView[] cachedOrders = createCachedOrders();
     private final RtTextVertexConsumer textVertexConsumer = new RtTextVertexConsumer();
     private final TextGlyphVisitor textGlyphVisitor = new TextGlyphVisitor();
     private final RtCustomQuadVertexConsumer customQuadVertexConsumer = new RtCustomQuadVertexConsumer();
@@ -119,15 +118,23 @@ public final class RtEntityCollector implements SubmitNodeCollector {
     // call for one entity carries the same value, so the last non-zero one seen this entity is enough.
     private int outlineColor;
     // Per-entity item stacks used to resolve direct-hit self-emission on held/dropped luminous items.
-    private ItemStack entityGroundStack = ItemStack.EMPTY;
-    private ItemStack entityMainHandStack = ItemStack.EMPTY;
-    private ItemStack entityRightHandStack = ItemStack.EMPTY;
-    private ItemStack entityLeftHandStack = ItemStack.EMPTY;
-    private ItemStack entityHeadStack = ItemStack.EMPTY;
+    private ItemStack entityGroundStack;
+    private ItemStack entityMainHandStack;
+    private ItemStack entityRightHandStack;
+    private ItemStack entityLeftHandStack;
+    private ItemStack entityHeadStack;
     private boolean capturingLivingEntity;
     private BlockState entityBlockContext;
     private BlockState activeSubmittedItemState;
     private int activeSubmittedItemLight;
+
+    private OrderedView[] createCachedOrders() {
+        OrderedView[] views = new OrderedView[CACHED_ORDER_LIMIT];
+        for (int i = 1; i < views.length; i++) {
+            views[i] = new OrderedView(i);
+        }
+        return views;
+    }
 
     /**
      * Point the collector at the capture buffer for the next {@code dispatcher.submit}, resetting the
@@ -137,23 +144,22 @@ public final class RtEntityCollector implements SubmitNodeCollector {
     public void begin(RtEntityCapture capture, boolean profileDynamicEntity) {
         this.capture = capture;
         this.profileDynamicEntity = capture != null && profileDynamicEntity;
-        this.entityGroundStack = ItemStack.EMPTY;
-        this.entityMainHandStack = ItemStack.EMPTY;
-        this.entityRightHandStack = ItemStack.EMPTY;
-        this.entityLeftHandStack = ItemStack.EMPTY;
-        this.entityHeadStack = ItemStack.EMPTY;
+        this.entityGroundStack = null;
+        this.entityMainHandStack = null;
+        this.entityRightHandStack = null;
+        this.entityLeftHandStack = null;
+        this.entityHeadStack = null;
         this.capturingLivingEntity = false;
         this.entityBlockContext = null;
         this.activeSubmittedItemState = null;
         this.activeSubmittedItemLight = 0;
         if (capture != null) {
             this.outlineColor = 0;
-            this.pendingOrder = 0;
         }
     }
 
     public void setGroundItemContext(ItemStack stack) {
-        this.entityGroundStack = stack != null ? stack : ItemStack.EMPTY;
+        this.entityGroundStack = stack;
     }
 
     /** Block state rendered by a falling block or {@code Display.BlockDisplay} for this entity. */
@@ -163,10 +169,10 @@ public final class RtEntityCollector implements SubmitNodeCollector {
 
     public void setLivingItemContext(ItemStack mainHand, ItemStack rightHand, ItemStack leftHand, ItemStack head) {
         this.capturingLivingEntity = true;
-        this.entityMainHandStack = mainHand != null ? mainHand : ItemStack.EMPTY;
-        this.entityRightHandStack = rightHand != null ? rightHand : ItemStack.EMPTY;
-        this.entityLeftHandStack = leftHand != null ? leftHand : ItemStack.EMPTY;
-        this.entityHeadStack = head != null ? head : ItemStack.EMPTY;
+        this.entityMainHandStack = mainHand;
+        this.entityRightHandStack = rightHand;
+        this.entityLeftHandStack = leftHand;
+        this.entityHeadStack = head;
     }
 
     /** This entity's Glowing-effect outline colour (opaque ARGB), or 0 if it isn't glowing. */
@@ -183,6 +189,13 @@ public final class RtEntityCollector implements SubmitNodeCollector {
     public <S> void submitModel(Model<? super S> model, S state, PoseStack poseStack, RenderType renderType,
                                 int lightCoords, int overlayCoords, int tintedColor, UvMapping uvMapping,
                                 int outlineColor) {
+        submitModelWithOrder(0, model, state, poseStack, renderType, lightCoords, overlayCoords, tintedColor,
+                uvMapping, outlineColor);
+    }
+
+    private <S> void submitModelWithOrder(int order, Model<? super S> model, S state, PoseStack poseStack,
+                                          RenderType renderType, int lightCoords, int overlayCoords,
+                                          int tintedColor, UvMapping uvMapping, int outlineColor) {
         TextureAtlasSprite sprite = uvMapping instanceof TextureAtlasSprite atlasSprite ? atlasSprite : null;
         if (capture == null) {
             return;
@@ -193,8 +206,7 @@ public final class RtEntityCollector implements SubmitNodeCollector {
         // Vanilla gives the base-colour banner pass order 0 even though it is drawn after an uncoloured,
         // exactly coplanar cloth pass. Move every banner-pattern pass out one rank: base colour becomes 1,
         // and the explicitly ordered emblem layers become 2+. Otherwise the BVH can select white cloth.
-        capture.currentOrder = pendingOrder + (isBannerPattern(renderType) ? 1 : 0);
-        pendingOrder = 0;
+        capture.currentOrder = order + (isBannerPattern(renderType) ? 1 : 0);
         if (profileDynamicEntity) {
             RtFrameStats.FRAME.count("entityModelSubmissions", 1);
         }
@@ -324,11 +336,17 @@ public final class RtEntityCollector implements SubmitNodeCollector {
 
     @Override
     public OrderedSubmitNodeCollector order(int order) {
-        // Single un-ordered capture sink reused synchronously (no queuing): the caller always issues the
-        // very next submission immediately after requesting an order, so stashing it for that one
-        // submitModel call (see there) is enough to recover banner/shield pattern-layer stacking.
-        pendingOrder = order;
-        return this;
+        if (order == 0) {
+            return this;
+        }
+        if (order > 0 && order < cachedOrders.length) {
+            return cachedOrders[order];
+        }
+        return new OrderedView(order);
+    }
+
+    static int orderOf(OrderedSubmitNodeCollector collector) {
+        return collector instanceof OrderedView view ? view.order : 0;
     }
 
     /** Capture a list of baked quads (items / block models), each textured from its sprite's atlas. */
@@ -933,7 +951,8 @@ public final class RtEntityCollector implements SubmitNodeCollector {
                     // Fox/Panda/Villager/Witch/Dolphin mouth- and hand-held items render with
                     // HoldingEntityRenderState's GROUND context while the capture has no dedicated ground stack;
                     // fall back to the main hand.
-                    case GROUND, FIXED -> entityGroundStack.isEmpty() ? entityMainHandStack : entityGroundStack;
+                    case GROUND, FIXED -> (entityGroundStack == null || entityGroundStack.isEmpty())
+                            ? entityMainHandStack : entityGroundStack;
                     default -> entityGroundStack;
                 }
                 : entityGroundStack;
@@ -1052,6 +1071,11 @@ public final class RtEntityCollector implements SubmitNodeCollector {
     @Override
     public void submitCustomGeometry(PoseStack poseStack, RenderType renderType,
                                      SubmitNodeCollector.CustomGeometryRenderer customGeometryRenderer) {
+        submitCustomGeometryWithOrder(0, poseStack, renderType, customGeometryRenderer);
+    }
+
+    private void submitCustomGeometryWithOrder(int order, PoseStack poseStack, RenderType renderType,
+                                               SubmitNodeCollector.CustomGeometryRenderer customGeometryRenderer) {
         if (capture == null) {
             return;
         }
@@ -1062,8 +1086,7 @@ public final class RtEntityCollector implements SubmitNodeCollector {
             return;
         }
 
-        capture.currentOrder = pendingOrder;
-        pendingOrder = 0;
+        capture.currentOrder = order;
         capture.clearUvRemap(); // custom callbacks already emit final texture/atlas UV coordinates
         boolean stochasticAlpha = isTranslucent(renderType);
         // Lines are untextured: bind the white slot so albedo is exactly the vertex colour (slot 0 is
@@ -1280,6 +1303,129 @@ public final class RtEntityCollector implements SubmitNodeCollector {
         @Override public VertexConsumer setUv2(int u, int v) { return this; }
         @Override public VertexConsumer setNormal(float x, float y, float z) { return this; }
         @Override public VertexConsumer setLineWidth(float width) { this.width = width; return this; }
+    }
+
+    /**
+     * Stateless ordered view returned by {@link #order(int)}. Binding the decal-stacking rank to the
+     * view ensures skipped submissions never leak an order into subsequent direct calls and multiple
+     * submissions issued on the same view all keep that rank.
+     */
+    private final class OrderedView implements OrderedSubmitNodeCollector {
+        private final int order;
+
+        private OrderedView(int order) {
+            this.order = order;
+        }
+
+        @Override
+        public <S> void submitModel(Model<? super S> model, S state, PoseStack poseStack, RenderType renderType,
+                                    int lightCoords, int overlayCoords, int tintedColor, UvMapping uvMapping,
+                                    int outlineColor) {
+            submitModelWithOrder(order, model, state, poseStack, renderType, lightCoords, overlayCoords,
+                    tintedColor, uvMapping, outlineColor);
+        }
+
+        @Override
+        public void submitCustomGeometry(PoseStack poseStack, RenderType renderType,
+                                         SubmitNodeCollector.CustomGeometryRenderer customGeometryRenderer) {
+            submitCustomGeometryWithOrder(order, poseStack, renderType, customGeometryRenderer);
+        }
+
+        @Override
+        public <S> void submitCrumblingOverlay(Model<? super S> model, S state, PoseStack poseStack,
+                                               RenderType renderType, int lightCoords, int overlayCoords,
+                                               int tintedColor,
+                                               ModelFeatureRenderer.CrumblingOverlay crumblingOverlay) {
+            RtEntityCollector.this.submitCrumblingOverlay(model, state, poseStack, renderType, lightCoords,
+                    overlayCoords, tintedColor, crumblingOverlay);
+        }
+
+        @Override
+        public void submitTextBackground(PoseStack poseStack, float x0, float y0, float x1, float y1,
+                                         int color, Font.DisplayMode displayMode, int lightCoords) {
+            RtEntityCollector.this.submitTextBackground(poseStack, x0, y0, x1, y1, color, displayMode, lightCoords);
+        }
+
+        @Override
+        public void submitShadow(PoseStack poseStack, float radius, List<EntityRenderState.ShadowPiece> pieces) {
+            RtEntityCollector.this.submitShadow(poseStack, radius, pieces);
+        }
+
+        @Override
+        public void submitNameTag(PoseStack poseStack, Vec3 nameTagAttachment, int offset, Component name,
+                                  boolean seeThrough, int lightCoords, CameraRenderState camera) {
+            RtEntityCollector.this.submitNameTag(poseStack, nameTagAttachment, offset, name, seeThrough,
+                    lightCoords, camera);
+        }
+
+        @Override
+        public void submitText(PoseStack poseStack, float x, float y, FormattedCharSequence string,
+                               boolean dropShadow, Font.DisplayMode displayMode, int lightCoords,
+                               int color, int backgroundColor, int outlineColor) {
+            RtEntityCollector.this.submitText(poseStack, x, y, string, dropShadow, displayMode, lightCoords,
+                    color, backgroundColor, outlineColor);
+        }
+
+        @Override
+        public void submitFlame(PoseStack poseStack, EntityRenderState renderState, Quaternionf rotation) {
+            RtEntityCollector.this.submitFlame(poseStack, renderState, rotation);
+        }
+
+        @Override
+        public void submitLeash(PoseStack poseStack, EntityRenderState.LeashState leashState) {
+            RtEntityCollector.this.submitLeash(poseStack, leashState);
+        }
+
+        @Override
+        public void submitMovingBlock(PoseStack poseStack, MovingBlockRenderState state, int outlineColor) {
+            RtEntityCollector.this.submitMovingBlock(poseStack, state, outlineColor);
+        }
+
+        @Override
+        public void submitBlockModel(PoseStack poseStack, RenderType renderType, List<BlockStateModelPart> parts,
+                                     int[] tintLayers, int lightCoords, int overlayCoords, int outlineColor) {
+            RtEntityCollector.this.submitBlockModel(poseStack, renderType, parts, tintLayers, lightCoords,
+                    overlayCoords, outlineColor);
+        }
+
+        @Override
+        public void submitMultiLayerBlockModel(PoseStack poseStack, List<BlockStateModelPart> parts,
+                                               boolean hasTranslucency, int[] tintLayers,
+                                               int lightCoords, int overlayCoords, int outlineColor) {
+            RtEntityCollector.this.submitMultiLayerBlockModel(poseStack, parts, hasTranslucency, tintLayers,
+                    lightCoords, overlayCoords, outlineColor);
+        }
+
+        @Override
+        public void submitItem(PoseStack poseStack, ItemDisplayContext displayContext, int lightCoords,
+                               int overlayCoords, int outlineColor, int[] tintLayers, ItemQuads quads,
+                               ItemStackRenderState.FoilType foilType) {
+            RtEntityCollector.this.submitItem(poseStack, displayContext, lightCoords, overlayCoords,
+                    outlineColor, tintLayers, quads, foilType);
+        }
+
+        @Override
+        public void submitBreakingBlockModel(PoseStack poseStack, List<BlockStateModelPart> parts, int progress,
+                                             boolean isBlockTranslucent) {
+            RtEntityCollector.this.submitBreakingBlockModel(poseStack, parts, progress, isBlockTranslucent);
+        }
+
+        @Override
+        public void submitShapeOutline(PoseStack poseStack, VoxelShape shape, RenderType renderType, int color,
+                                       float width, boolean afterTerrain) {
+            RtEntityCollector.this.submitShapeOutline(poseStack, shape, renderType, color, width, afterTerrain);
+        }
+
+        @Override
+        public void submitQuadParticleGroup(QuadParticleRenderState particles) {
+            RtEntityCollector.this.submitQuadParticleGroup(particles);
+        }
+
+        @Override
+        public void submitGizmoPrimitives(DrawableGizmoPrimitives.Group group, CameraRenderState camera,
+                                          boolean onTop) {
+            RtEntityCollector.this.submitGizmoPrimitives(group, camera, onTop);
+        }
     }
 
     @Override

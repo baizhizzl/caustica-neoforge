@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 
 /**
@@ -35,8 +36,8 @@ import it.unimi.dsi.fastutil.ints.IntArrayList;
  * image-view handle paired with its owning {@link GpuTextureView}: some render types are rebuilt every
  * frame with a fresh identity (the charged-creeper energy swirl scrolls its texture transform), while
  * dynamic textures (skins, maps, mod overlays) can close and recreate views whose Vulkan handle may be
- * reused by the driver. Tracking the {@link GpuTextureView} detects closed views and recycles their
- * slots after in-flight frames finish.
+ * reused by the driver. Tracking the {@link GpuTextureView} and a monotonic per-slot generation lets
+ * cached geometry detect closed or recycled slots before tracing.
  *
  * <p>The view is obtained through the <b>public</b> {@code RenderType.prepare()} → {@link
  * PreparedRenderType#textures()} API (a list of {@code Texture(name, GpuTextureView, sampler)}): the
@@ -72,6 +73,8 @@ public final class RtEntityTextures {
     // Live VkImageView handle → owning slot entry. Checking owner.isClosed() detects destroyed views even
     // when the driver reuses the same VkImageView handle address for a newly created dynamic texture.
     private final Map<Long, SlotEntry> handleSlots = new HashMap<>();
+    // Live slot index → owning slot entry for O(1) liveness and generation validation from cached geometry.
+    private final Int2ObjectOpenHashMap<SlotEntry> slotEntries = new Int2ObjectOpenHashMap<>();
     private final ArrayDeque<RetiredSlot> retiredSlots = new ArrayDeque<>();
     private final IntArrayList freeSlots = new IntArrayList();
     // Atlas-location → resolved GpuTextureView, checked for isClosed() so recreated dynamic textures
@@ -82,6 +85,8 @@ public final class RtEntityTextures {
     // reset/recreate; a lower value stops allocating new slots immediately without invalidating old ones.
     private int capacity = maxTextures();
     private int nextSlot = 1;
+    // Monotonic across slot recycling and resets so cached geometry never aliases a recycled slot.
+    private long nextSlotGeneration;
     private long frameTick;
     private boolean loggedFailure;
     private boolean loggedMaterialFailure;
@@ -92,7 +97,7 @@ public final class RtEntityTextures {
     // Cached RenderSetup.TextureBinding#location() (the class is package-private, the method public).
     private Method locationMethod;
 
-    private record SlotEntry(int slot, GpuTextureView owner, long handle) {
+    private record SlotEntry(int slot, GpuTextureView owner, long handle, long generation) {
     }
 
     private record RetiredSlot(int slot, long readyFrame) {
@@ -101,7 +106,7 @@ public final class RtEntityTextures {
     private record Pending(int slot, GpuTextureView owner, long view) {
     }
 
-    private RtEntityTextures() {
+    RtEntityTextures() {
     }
 
     /**
@@ -157,13 +162,15 @@ public final class RtEntityTextures {
      * Bindless slot of a solid-white 1x1 texture, for untextured geometry (leashes, custom line
      * ribbons) whose colour comes entirely from the per-prim tint. Slot 0 (the block atlas) is NOT a
      * substitute: the hit shader multiplies albedo by the sampled texel, and UV (0,0) lands on
-     * whatever sprite is stitched at the atlas origin. The texture is registered with the
-     * TextureManager on first use and then resolved/cached by the ordinary atlas-slot path, so it
-     * survives {@link #reset} like any other atlas. Falls back to slot 0 if registration fails.
+     * whatever sprite is stitched at the atlas origin. Re-registers the dynamic texture whenever it has
+     * not been registered yet or its backing view has been closed (including after {@link #reset}).
      */
     public int whiteSlot() {
         GpuTextureView existing = atlasViewCache.get(WHITE_LOCATION);
-        if (!whiteRegistered || (existing != null && existing.isClosed())) {
+        if (whiteRegistered && existing == null) {
+            existing = lookupRegisteredView(WHITE_LOCATION);
+        }
+        if (!whiteRegistered || existing == null || existing.isClosed()) {
             whiteRegistered = true;
             atlasViewCache.remove(WHITE_LOCATION);
             NativeImage image = new NativeImage(1, 1, false);
@@ -172,6 +179,39 @@ public final class RtEntityTextures {
                     .register(WHITE_LOCATION, new DynamicTexture(() -> "caustica RT white", image));
         }
         return slotForAtlas(WHITE_LOCATION);
+    }
+
+    private static GpuTextureView lookupRegisteredView(Identifier location) {
+        try {
+            return Minecraft.getInstance().getTextureManager().getTexture(location).getTextureView();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Monotonic generation token of the view currently occupying {@code slot} (0 for the always-live
+     * fallback slot 0, or -1 if {@code slot} has no live open view).
+     */
+    public long slotGeneration(int slot) {
+        if (slot == 0) {
+            return 0L;
+        }
+        SlotEntry entry = slotEntries.get(slot);
+        return entry != null && !entry.owner().isClosed() ? entry.generation() : -1L;
+    }
+
+    /**
+     * True iff {@code slot} still references the same live, unclosed texture view that produced
+     * {@code expectedGeneration}. Checked before tracing cached geometry so closed or recycled dynamic
+     * texture views are never sampled.
+     */
+    public boolean isSlotValid(int slot, long expectedGeneration) {
+        if (slot == 0) {
+            return true;
+        }
+        SlotEntry entry = slotEntries.get(slot);
+        return entry != null && entry.generation() == expectedGeneration && !entry.owner().isClosed();
     }
 
     /**
@@ -183,8 +223,11 @@ public final class RtEntityTextures {
         if (textureView == null || textureView.isClosed()) {
             return 0;
         }
-        long view = vkImageView(textureView);
-        if (view == 0L) {
+        return registerTextureView(textureView, vkImageView(textureView));
+    }
+
+    int registerTextureView(GpuTextureView textureView, long view) {
+        if (textureView == null || textureView.isClosed() || view == 0L) {
             return 0;
         }
         SlotEntry existing = handleSlots.get(view);
@@ -201,7 +244,9 @@ public final class RtEntityTextures {
         if (slot <= 0) {
             return 0;
         }
-        handleSlots.put(view, new SlotEntry(slot, textureView, view));
+        SlotEntry entry = new SlotEntry(slot, textureView, view, ++nextSlotGeneration);
+        handleSlots.put(view, entry);
+        slotEntries.put(slot, entry);
         pending.add(new Pending(slot, textureView, view));
         return slot;
     }
@@ -222,8 +267,14 @@ public final class RtEntityTextures {
 
     private void retireSlot(int slot) {
         if (slot > 0) {
+            slotEntries.remove(slot);
             retiredSlots.addLast(new RetiredSlot(slot, frameTick + RECYCLE_DELAY_FRAMES));
         }
+    }
+
+    void advanceFrameAndSweep() {
+        frameTick++;
+        sweepClosedSlots();
     }
 
     private void sweepClosedSlots() {
@@ -243,8 +294,7 @@ public final class RtEntityTextures {
 
     /** Sweep closed views, recycle matured slots, and upload pending bindless descriptors before tracing. */
     public void uploadPending(RtPipeline pipeline, long sampler) {
-        frameTick++;
-        sweepClosedSlots();
+        advanceFrameAndSweep();
         if (pending.isEmpty()) {
             return;
         }
@@ -273,6 +323,7 @@ public final class RtEntityTextures {
         untexturedCache.clear();
         locationCache.clear();
         handleSlots.clear();
+        slotEntries.clear();
         retiredSlots.clear();
         freeSlots.clear();
         atlasViewCache.clear();
