@@ -132,6 +132,11 @@ public final class RtHdrCompositePipeline {
         }
     }
 
+    /** Called after device idle on resize, before any view can be recycled. */
+    public void invalidateOutputBindings() {
+        for (long[] bound : boundImages) bound[0] = 0L;
+    }
+
     /** Bind the in-place HDR image (storage) and the overlay (combined image sampler, GENERAL layout). */
     public void setImages(int slot, long hdrImageView, long sourceView, long uiOutputView, long coverageView, long sampler) {
         long[] bound = boundImages[slot];

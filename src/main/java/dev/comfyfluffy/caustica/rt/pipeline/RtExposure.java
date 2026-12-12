@@ -111,6 +111,11 @@ public final class RtExposure {
                 snapshot.evScene(), snapshot.evTarget(), snapshot.evApplied());
     }
 
+    /** Called after device idle on resize, before any view can be recycled. */
+    public void invalidateOutputBindings() {
+        if (pipeline != null) pipeline.invalidateOutputBindings();
+    }
+
     public void ensureResources(RtContext ctx) {
         if (image == null) {
             image = ctx.createStorageImage(1, 1, VK10.VK_FORMAT_R32_SFLOAT, "display exposure");

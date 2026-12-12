@@ -6,7 +6,7 @@
 // flat; only the normal tilts). Three things make it read as water rather than animated glass:
 //  * Sharp-crested profile: each component is h = a·exp(S·(sin φ − 1)) — peaked crests, wide flat
 //    troughs (pure sines look like rolling jelly). Still C∞ smooth with an exact analytic gradient.
-//  * Real deep-water dispersion ω = √(g·k): long swell strides past (λ=14 m → ~4.7 m/s) while short
+//  * Period-quantized deep-water dispersion ω ≈ √(g·k): long swell strides past (λ=14 m → ~4.7 m/s) while short
 //    chop flutters nearly in place — wrong relative speeds are the biggest tell of fake water.
 //  * Wind + meander: headings spread around a fixed wind direction (tight for the swell, wide for the
 //    chop), and the largest components' phase is modulated along their crest (chain-ruled into the
@@ -18,10 +18,7 @@ import world_common;
 import world_core;
 
 public static const float WATER_WAVE_STRENGTH = 0.3;  // slope scale (higher = choppier glints / more broken reflections)
-public static const float WAVE_SPEED = 0.8;           // global time scale; dispersion keeps relative speeds physical
 public static const int   WAVE_COUNT = 10;            // λ = 14 m … 0.38 m (each octave 1.5× shorter)
-public static const float WAVE_G = 9.81;
-public static const float2 WAVE_WIND = normalize(float2(1.0, 0.35)); // dominant travel direction
 public static const float WAVE_MEANDER = 1.1;         // crest phase-wobble amplitude (rad) on the long components
 public float waterWaveLodWeight(float wavelength, float footprint) {
     float cyclesPerPixel = max(footprint, 0.0) / max(wavelength, 1.0e-4);
@@ -33,51 +30,60 @@ public float waterWaveLodWeight(float wavelength, float footprint) {
 // gradient — the trigonometry is shared, but the chain-rule work is not free.
 public void waterWaveSpectrum<let WITH_DT : int>(float2 p, float t, float footprint,
                                           out float2 grad, out float2 gradDt) {
-    // Per-wave steepness a·k, wavelength λ, wavenumber k = 2π/λ, deep-water ω = √(g·k), and wind-spread
-    // unit headings precomputed across all 10 octaves so no per-octave trig/sqrt runs on constant indices.
+    // RtComposite wraps X/Z every 4096 blocks and time every 3600 seconds.
+    // Quantize each original wave vector to the nearest integer turns per tile;
+    // round 0.8 * sqrt(g*k) to EVEN turns/hour so the half-speed meander also
+    // loops. The meander vector is independently rounded from 0.4 * (-kz, kx).
+    // Keep the actual quantized derivatives, including the lateral modulation.
+    const float TAU = 6.283185307179586;
+    const float3 TURNS[WAVE_COUNT] = {
+        float3(259, 135, -962), float3(430, 87, -1178), float3(635, 175, -1442),
+        float3(742, 651, -1766), float3(1435, -367, -2164), float3(1539, 1602, -2650),
+        float3(3138, 1121, -3246), float3(4790, -1429, -3976), float3(1544, 7338, -4868),
+        float3(9513, -6000, -5964)
+    };
+    const float2 MEANDER[4] = {
+        float2(-54, 104), float2(-35, 172), float2(-70, 254), float2(-260, 297)
+    };
     const float Q[WAVE_COUNT] = { 0.030, 0.035, 0.042, 0.050, 0.060, 0.065, 0.065, 0.058, 0.048, 0.038 };
+    // 4096 / length(TURNS[i].xy), precomputed to keep sqrt out of the loop.
     const float LAMBDA[WAVE_COUNT] = {
-        14.00000000, 9.33333333, 6.22222222, 4.14814815, 2.76543210,
-        1.84362140, 1.22908093, 0.81938729, 0.54625819, 0.36417213
+        14.02394367, 9.33640222, 6.21856455, 4.14953193, 2.76535027,
+        1.84382487, 1.22921084, 0.81942716, 0.54622958, 0.36418290
     };
-    const float K[WAVE_COUNT] = {
-        0.44879895, 0.67319843, 1.00979764, 1.51469646, 2.27204469,
-        3.40806703, 5.11210055, 7.66815083, 11.50222624, 17.25333936
-    };
-    const float W[WAVE_COUNT] = {
-        2.09826526, 2.56983956, 3.14739773, 3.85475916, 4.72109638,
-        5.78213808, 7.08164385, 8.67320703, 10.62246585, 13.00981140
-    };
-    const float DX[WAVE_COUNT] = {
-        0.88643689, 0.98028219, 0.96396434, 0.75184189, 0.96875772,
-        0.69285884, 0.94170789, 0.95829132, 0.20589894, 0.84580863
-    };
-    const float DY[WAVE_COUNT] = {
-        0.46284951, 0.19760319, 0.26603034, 0.65934487, -0.24800902,
-        0.72107325, 0.33643312, -0.28579285, 0.97857326, -0.53348642
-    };
-    t *= WAVE_SPEED;
+
+    // Split the phase into an exact binary-fraction cell and a small residual.
+    // Reducing the cell BEFORE adding the residual keeps short ripples precise
+    // even far from zero or just before the clock wraps. Cell size is 1/64 of
+    // the tile and 1/16 of the hour; the fractional part is unchanged by a wrap.
+    float3 domain = float3(p, t);
+    float3 cellSize = float3(64.0, 64.0, 225.0);
+    float3 cell = round(domain / cellSize);
+    float3 cellPhase = cell * float3(1.0 / 64.0, 1.0 / 64.0, 1.0 / 16.0);
+    float3 localPhase = (domain - cell * cellSize) / float3(4096.0, 4096.0, 3600.0);
     grad = float2(0.0, 0.0);
     gradDt = float2(0.0, 0.0);
     for (int i = 0; i < WAVE_COUNT; i++) {
         float lodWeight = waterWaveLodWeight(LAMBDA[i], footprint);
         if (lodWeight <= 0.0) break;
-        float k = K[i];
-        float w = W[i];
-        float2 d = float2(DX[i], DY[i]);
-        float ph = k * dot(d, p) - w * t + 1.7 * float(i) * float(i);
-        float2 dph = k * d;
-        float phDt = -w;                      // ∂φ/∂t
-        float2 dphDt = float2(0.0, 0.0);      // ∂(∇φ)/∂t
-        if (i < 4) { // meander only the components whose fronts are long enough to read as lines
-            float2 pd = float2(-d.y, d.x);
-            float wph = 0.4 * k * dot(pd, p) + 0.5 * w * t;
-            ph += WAVE_MEANDER * sin(wph);
-            dph += (WAVE_MEANDER * cos(wph) * 0.4 * k) * pd;
+        float3 turns = TURNS[i];
+        float ph = TAU * (frac(dot(turns, cellPhase)) + dot(turns, localPhase))
+                + 1.7 * float(i) * float(i);
+        float2 dph = turns.xy * (TAU / 4096.0);
+        float phDt = turns.z * (TAU / 3600.0);     // per real second, speed already baked in
+        float2 dphDt = float2(0.0);
+        if (i < 4) {
+            float3 meander = float3(MEANDER[i], -0.5 * turns.z);
+            float wph = TAU * (frac(dot(meander, cellPhase)) + dot(meander, localPhase));
+            float2 dw = meander.xy * (TAU / 4096.0);
+            float wobble = WAVE_MEANDER * sin(wph);
+            float slope = WAVE_MEANDER * cos(wph);
+            ph += wobble;
+            dph += slope * dw;
             if (WITH_DT != 0) {
-                float wphDt = 0.5 * w;
-                phDt += WAVE_MEANDER * cos(wph) * wphDt;
-                dphDt = (-WAVE_MEANDER * sin(wph) * wphDt * 0.4 * k) * pd;
+                float wphDt = meander.z * (TAU / 3600.0);
+                phDt += slope * wphDt;
+                dphDt = (-wobble * wphDt) * dw;
             }
         }
         float S = 1.2 + 0.12 * float(i); // crest sharpness: the short chop is choppier
@@ -85,7 +91,7 @@ public void waterWaveSpectrum<let WITH_DT : int>(float2 p, float t, float footpr
         float cosPh = cos(ph);
         float e = exp(S * (sinPh - 1.0));
         // a = Q/k; ∇h = a·S·cos φ·e^{S(sin φ−1)}·∇φ
-        float amplitude = lodWeight * (Q[i] / k) * S;
+        float amplitude = lodWeight * (Q[i] * LAMBDA[i] / TAU) * S;
         grad += amplitude * cosPh * e * dph;
         if (WITH_DT != 0) {
             // ∂/∂t of the term above, chain-ruled through φ and ∇φ.
@@ -114,7 +120,7 @@ public void waterWaveGradTemporal(float2 p, float currentT, float previousT, flo
                            out float2 currentGrad, out float2 previousGrad) {
     float2 gradDt;
     waterWaveSpectrum<1>(p, currentT, footprint, currentGrad, gradDt);
-    previousGrad = currentGrad - (currentT - previousT) * WAVE_SPEED * gradDt;
+    previousGrad = currentGrad - (currentT - previousT) * gradDt;
 }
 
 // Perturb a (near-)horizontal water surface normal by the wave field. Flowing side faces (|n.y| small)

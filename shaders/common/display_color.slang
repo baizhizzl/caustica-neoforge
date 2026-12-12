@@ -56,10 +56,12 @@ public float3 ditherPq10Bit(float3 code, int2 pix) {
 }
 
 public float3 ditherSdr8Bit(float3 sdrColor, int2 pix) {
+    // The first shelf of the baked SDR LUT is a few millionths above black.
     if (all(sdrColor <= float3(1.0e-5))) return float3(0.0);
-    float u = interleavedNoise(pix);
-    float tri = u < 0.5 ? (sqrt(2.0 * u) - 1.0) : (1.0 - sqrt(2.0 * (1.0 - u)));
-    return clamp(sdrColor + tri * (1.0 / 255.0), 0.0, 1.0);
+    // Uniform half-LSB dither gives stochastic rounding at the rgba8 store.
+    // Stay inside both rounding ties so exact color codes remain stable.
+    float offset = (interleavedNoise(pix) - 0.5) * (0.9999 / 255.0);
+    return saturate(sdrColor + offset);
 }
 
 public float3 bilinearSrgb(float3 a, float3 b, float3 c, float3 d, float2 weight) {

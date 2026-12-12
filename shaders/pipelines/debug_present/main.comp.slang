@@ -1,5 +1,5 @@
 // Computes and presents debugView content as a final inspection pass after ordinary path-traced
-// radiance, RR/fallback upscale, exposure metering, and the ACES display transform. Keeping debug
+// radiance, RR/fallback upscale and exposure metering; it replaces the ACES display transform. Keeping debug
 // coloring out of the occupancy-bound primary raygen avoids register pressure on the normal render path.
 //
 // Reads the guide buffers directly at their real render resolution and nearest-samples them into the

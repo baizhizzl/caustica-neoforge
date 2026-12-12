@@ -216,6 +216,11 @@ public final class RtBloomPipeline {
         return levels;
     }
 
+    /** Called after device idle on resize, before any view can be recycled. */
+    public void invalidateOutputBindings() {
+        boundSourceView = 0L;
+    }
+
     /**
      * Point every step's descriptor set at this frame's images. {@code levels[0]} is the half-resolution
      * prefiltered level the display mapper reads; the rest are the pyramid.

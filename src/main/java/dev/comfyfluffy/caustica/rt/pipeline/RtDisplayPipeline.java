@@ -145,6 +145,11 @@ public final class RtDisplayPipeline {
         }
     }
 
+    /** Called after device idle on resize, before any view can be recycled. */
+    public void invalidateOutputBindings() {
+        boundOutputView = 0L;
+    }
+
     public void setImages(long outputImageView, long rtImageView, long exposureImageView, long hdrImageView,
                            long lutView, long lutSampler, long hdrLutView, long hdrLutSampler,
                            long lookLutView, long lookLutSampler, long bloomView, long bloomSampler) {

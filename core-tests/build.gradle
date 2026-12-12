@@ -6,6 +6,12 @@ sourceSets.main.java {
     include("dev/comfyfluffy/caustica/compat/ScratchLists.java")
     include("dev/comfyfluffy/caustica/compat/UvRectIndex.java")
     include("dev/comfyfluffy/caustica/ngx/DlssSettings.java")
+    include("dev/comfyfluffy/caustica/rt/RtFramePlan.java")
+    include("dev/comfyfluffy/caustica/rt/pipeline/RtHistogramSampling.java")
+    include("dev/comfyfluffy/caustica/rt/terrain/RtTerrainWindow.java")
+    include("dev/comfyfluffy/caustica/rt/terrain/RtEditBatch.java")
+    include("dev/comfyfluffy/caustica/rt/entity/EntityTransforms.java")
+    include("dev/comfyfluffy/caustica/rt/entity/BlockEntityOrder.java")
 }
 dependencies {
     testImplementation platform("org.junit:junit-bom:5.12.2")
@@ -35,4 +41,14 @@ dependencies {
     contractsImplementation "org.ow2.asm:asm-tree:9.9"
     testImplementation sourceSets.contracts.output
     testImplementation "org.ow2.asm:asm-tree:9.9"
+}
+
+
+tasks.register("benchmarkEntityTransforms", JavaExec) {
+    group = "verification"
+    description = "Compare entity transform allocation; not an in-game FPS benchmark."
+    dependsOn(tasks.named("benchmarkClasses"))
+    classpath = sourceSets.benchmark.runtimeClasspath
+    mainClass = "dev.comfyfluffy.caustica.rt.entity.EntityTransformAllocationBenchmark"
+    jvmArgs("-Xms256m", "-Xmx256m")
 }

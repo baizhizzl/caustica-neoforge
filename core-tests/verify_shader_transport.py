@@ -16,6 +16,8 @@ import sys
 
 
 TESTS = {
+    "testWaterWavePeriod": "water gradient and derivative repeat across block rebases and clock wrap",
+    "testWaterWaveTemporal": "water reprojection derivative agrees with independent temporal samples",
     "testCachedPrimaryRoundTrip": "cached payload fields, active flags, exact direction and sky radiance",
     "testCachedFrostedTransmission": "authored frosted-dielectric transmission after cache round trip",
     "testTerminalCelestialMis": "terminal celestial energy and continuing MIS complement",

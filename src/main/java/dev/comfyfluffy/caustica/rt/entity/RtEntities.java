@@ -66,11 +66,11 @@ import dev.comfyfluffy.caustica.rt.pipeline.RtPipeline;
 import it.unimi.dsi.fastutil.floats.FloatArrayList;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -175,10 +175,6 @@ public final class RtEntities {
     // the mesh upload + refit entirely — still mobs, item frames/armor stands, and spinning/bobbing
     // dropped items become table-entry + instance writes only.
 
-    // Max per-axis residual (blocks) for a capture to count as a rigid transform of the reference mesh.
-    // Well below a texel (1/16 block) and DLSS-RR jitter; float pose math noise is ~1e-5.
-    private static final float RIGID_FIT_EPS = 2.0e-3f;
-
     // Each per-entity ring slot owns one persistent AS. Timeline completion guards cursor reuse,
     // mapped writes, refits, rebuilds, and destruction.
     private static final int REFIT_RING = KEEP_FRAMES;
@@ -193,9 +189,6 @@ public final class RtEntities {
     private static final long MOTION_ALIGNMENT = 16L;
     private static final int MOTION_UNUSED_RETIRE_CYCLES = 16;
     private static final int TRANSIENT_BUFFER_LIST_CAPACITY = 8;
-    // Identity 3x4 row-major. Particles are already captured in rebased space; dynamic entities use a
-    // translate/yaw instance transform because their geometry is captured around the entity anchor.
-    private static final float[] IDENTITY = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     private static final Motion NO_MOTION = new Motion(0L, 0f, 0f, 0f);
 
     // Reusable capture pipeline (single-threaded on the render thread).
@@ -298,8 +291,9 @@ public final class RtEntities {
     private int particleCursor;
 
     // Persistent per-block-entity geometry, keyed by BlockPos.asLong(). Built once and reused every frame.
-    private final Map<Long, BeEntry> beCache = new HashMap<>();
-    private final List<BeCandidate> beCandidates = new ArrayList<>();
+    private final Long2ObjectOpenHashMap<BeEntry> beCache = new Long2ObjectOpenHashMap<>();
+    private final ArrayList<BeCandidate> beCandidates = new ArrayList<>();
+    private final BlockEntityOrder<BeCandidate> beOrder = new BlockEntityOrder<>(beCandidates, RtEntities::compareCandidates);
     // Candidates selected for emission this frame, ordered by position before their instances are built.
     private final List<BeCandidate> beSelected = new ArrayList<>();
     private final ArrayDeque<BeCandidate> beCandidatePool = new ArrayDeque<>();
@@ -546,21 +540,21 @@ public final class RtEntities {
         long posKey;
         // Resolved during preparation and emitted after the selected candidates are reordered by position.
         BeEntry preparedEntry;
-        float[] preparedDisp;
+        long preparedDispAddr;
 
         void set(BlockEntity be, double dist2, long posKey) {
             this.be = be;
             this.dist2 = dist2;
             this.posKey = posKey;
             this.preparedEntry = null;
-            this.preparedDisp = null;
+            this.preparedDispAddr = 0L;
         }
     }
 
-    private static final Comparator<BeCandidate> BE_CANDIDATE_ORDER = (a, b) -> {
+    private static int compareCandidates(BeCandidate a, BeCandidate b) {
         int byDistance = Double.compare(a.dist2, b.dist2);
         return byDistance != 0 ? byDistance : Long.compare(a.posKey, b.posKey);
-    };
+    }
 
     // Emitted block entities are ordered by position so camera movement/rotation never permutes them.
     private static final Comparator<BeCandidate> BE_POS_ORDER = (a, b) -> Long.compare(a.posKey, b.posKey);
@@ -575,24 +569,8 @@ public final class RtEntities {
         final MotionArena motion = new MotionArena();
         final ArrayList<EntitySlot> usedEntitySlots = new ArrayList<>(entityListCapacity());
         final ArrayList<BeEntry> usedBlockEntities = new ArrayList<>();
-        final ArrayList<float[]> transformPool = new ArrayList<>(entityListCapacity());
-        int transformCursor;
+        final EntityTransforms transforms = new EntityTransforms(entityListCapacity());
         final TrackedGraphicsUse graphicsUse = new TrackedGraphicsUse();
-
-        float[] translation(float x, float y, float z) {
-            float[] m;
-            if (transformCursor < transformPool.size()) {
-                m = transformPool.get(transformCursor);
-            } else {
-                m = new float[12];
-                transformPool.add(m);
-            }
-            transformCursor++;
-            m[0] = 1f; m[1] = 0f; m[2] = 0f; m[3] = x;
-            m[4] = 0f; m[5] = 1f; m[6] = 0f; m[7] = y;
-            m[8] = 0f; m[9] = 0f; m[10] = 1f; m[11] = z;
-            return m;
-        }
 
         void reset() {
             instances.clear();
@@ -602,7 +580,7 @@ public final class RtEntities {
             buffers.clear();
             usedEntitySlots.clear();
             usedBlockEntities.clear();
-            transformCursor = 0;
+            transforms.reset();
             motion.reset();
         }
 
@@ -663,7 +641,7 @@ public final class RtEntities {
      * with the terrain static instances. The caller (RtComposite) records the returned BLAS builds
      * before the TLAS build and pushes the geometry-table address. Returns terrain-only (no BLAS, addr 0)
      * when disabled or nothing captured. Dynamic entity coordinates are local and placed by TLAS instances;
-     * particles remain captured rebase-relative with an identity instance.
+     * particles are recentered around their cloud midpoint before upload.
      */
     public FrameEntities beginFrame(RtContext ctx, List<RtAccel.Instance> base, int rbx, int rby, int rbz,
                                     double camX, double camY, double camZ, Matrix4f projection, Matrix4f viewRotation) {
@@ -866,6 +844,9 @@ public final class RtEntities {
                 RtFrameStats.FRAME.endStage("entity.capture.motion", motionStart);
             }
             curVerts.put(id, storeEntityPrev(prev, capture.verts, ix, iy, iz));
+            // The frame slot must be retired before its matrix pool can be touched, even for a
+            // first-frame mesh with no motion upload. Every non-empty capture emits an instance.
+            beginBuildIfNeeded(ctx, build);
             // Rigid reuse first: a pose that is a rigid transform of the entity's last-built mesh
             // re-references that AS through the instance transform — no upload, no refit.
             boolean reused;
@@ -877,7 +858,7 @@ public final class RtEntities {
             }
             if (!reused) {
                 appendCapture(ctx, build, motion, id, ENTITY_BIT, mask,
-                        translationTransform(relX, relY, relZ));
+                        build.lists.transforms.translation(relX, relY, relZ));
             }
             build.logicalCount++;
             RtFrameStats.FRAME.count("entitiesCaptured", 1);
@@ -978,6 +959,15 @@ public final class RtEntities {
             return new Motion(0L, dx0, dy0, dz0);
         }
 
+        return new Motion(uploadDeformation(ctx, build, curVerts, prevVerts, vc, sx, sy, sz), 0f, 0f, 0f);
+    }
+
+    /**
+     * Stream vertex deltas straight into this frame's mapped vec4 arena. Return the address, not
+     * the arena's mutable slice, so later allocations and BE reordering cannot redirect the upload.
+     */
+    private long uploadDeformation(RtContext ctx, FrameBuild build, float[] curVerts, float[] prevVerts,
+                                   int vc, float sx, float sy, float sz) {
         beginBuildIfNeeded(ctx, build);
         long bytes = (long) vc * 4L * Float.BYTES;
         MotionSlice disp = build.motion.allocate(ctx, bytes);
@@ -990,7 +980,7 @@ public final class RtEntities {
             out += 16;
         }
         RtFrameStats.FRAME.count("entityMotionUploadBytes", bytes);
-        return new Motion(disp.deviceAddress, 0f, 0f, 0f);
+        return disp.deviceAddress;
     }
 
     private static EntityPrev storeEntityPrev(EntityPrev prev, FloatArrayList cur,
@@ -1006,19 +996,6 @@ public final class RtEntities {
         out.anchorY = anchorY;
         out.anchorZ = anchorZ;
         return out;
-    }
-
-    /** Core per-vertex disp builder: {@code (cur − prev) + rebaseShift}, packed vec4/vertex (w = 0). */
-    private static float[] buildDisp(float[] cur, int curSize, float[] prev, float sx, float sy, float sz) {
-        int vc = curSize / 3;
-        float[] d = new float[vc * 4];
-        for (int i = 0; i < vc; i++) {
-            d[i * 4]     = (cur[i * 3]     - prev[i * 3])     + sx;
-            d[i * 4 + 1] = (cur[i * 3 + 1] - prev[i * 3 + 1]) + sy;
-            d[i * 4 + 2] = (cur[i * 3 + 2] - prev[i * 3 + 2]) + sz;
-            d[i * 4 + 3] = 0f;
-        }
-        return d;
     }
 
     /**
@@ -1214,10 +1191,15 @@ public final class RtEntities {
             BeCandidate candidate = candidates.get(i);
             candidate.be = null;
             candidate.preparedEntry = null;
-            candidate.preparedDisp = null;
+            candidate.preparedDispAddr = 0L;
             beCandidatePool.addLast(candidate);
         }
         candidates.clear();
+        beSelected.clear();
+        int blockEntityCap = maxBlockEntities();
+        if (blockEntityCap == 0 || build.full()) {
+            return;
+        }
         int viewChunks = beViewChunks();
         for (int cx = pcx - viewChunks; cx <= pcx + viewChunks; cx++) {
             for (int cz = pcz - viewChunks; cz <= pcz + viewChunks; cz++) {
@@ -1238,19 +1220,14 @@ public final class RtEntities {
                 }
             }
         }
-        if (candidates.size() > 1) {
-            candidates.sort(BE_CANDIDATE_ORDER);
-        }
-        // Distance order decides which block entities fit the per-frame and per-total budgets; prepare them
-        // first, then emit the selected set ordered by position so the instance list stays stable.
-        beSelected.clear();
-        int blockEntityCap = maxBlockEntities();
-        int entityCap = maxEntities();
-        for (int read = 0; read < candidates.size() && beSelected.size() < blockEntityCap; read++) {
-            if (build.logicalCount + beSelected.size() >= entityCap) {
+        // The rebuild cap limits new geometry, not reusable entries. Keep polling through misses.
+        int budget = Math.min(blockEntityCap, maxEntities() - build.logicalCount);
+        beOrder.begin(budget);
+        while (beSelected.size() < budget) {
+            BeCandidate candidate = beOrder.poll();
+            if (candidate == null) {
                 break;
             }
-            BeCandidate candidate = candidates.get(read);
             if (prepareBlockEntity(ctx, build, beDispatcher, candidate, partial, now)) {
                 beSelected.add(candidate);
             }
@@ -1259,9 +1236,9 @@ public final class RtEntities {
             beSelected.sort(BE_POS_ORDER);
         }
         for (BeCandidate candidate : beSelected) {
-            emitBe(ctx, build, candidate.preparedEntry, candidate.preparedDisp, rbx, rby, rbz);
+            emitBe(ctx, build, candidate.preparedEntry, candidate.preparedDispAddr, rbx, rby, rbz);
             candidate.preparedEntry = null;
-            candidate.preparedDisp = null;
+            candidate.preparedDispAddr = 0L;
         }
         beSelected.clear();
     }
@@ -1273,12 +1250,12 @@ public final class RtEntities {
     private boolean prepareBlockEntity(RtContext ctx, FrameBuild build, BlockEntityRenderDispatcher beDispatcher,
                                        BeCandidate candidate, float partial, long now) {
         BlockEntity be = candidate.be;
-        long key = be.getBlockPos().asLong();
+        long key = candidate.posKey;
         BeEntry entry = beCache.get(key);
         if (canSkipBlockEntityExtract(entry, be)) {
             entry.lastSeen = now;
             candidate.preparedEntry = entry;
-            candidate.preparedDisp = null;
+            candidate.preparedDispAddr = 0L;
             RtFrameStats.FRAME.count("blockEntitiesFastReused", 1);
             return true;
         }
@@ -1306,7 +1283,7 @@ public final class RtEntities {
         }
         long hash = capture.meshHash();
         boolean texturesValid = entry != null && areBeTexturesValid(entry);
-        float[] disp = null; // static unless the mesh changed this frame (chest lid / spawner animation)
+        long dispAddr = 0L; // static unless the mesh changed this frame (chest lid / spawner animation)
         if (entry == null || !texturesValid || entry.meshHash != hash) {
             // Geometry or referenced texture slots changed (or new BE) → rebuild within this frame's budget.
             if (beBuildsThisFrame >= beBuildsPerFrame()) {
@@ -1320,13 +1297,14 @@ public final class RtEntities {
                     return false;
                 }
                 candidate.preparedEntry = entry; // over budget: keep last geometry, no MV
-                candidate.preparedDisp = null;
+                candidate.preparedDispAddr = 0L;
                 return true;
             }
             // Per-vertex MV from the previous build's block-local mesh (same vertex count ⇒ pairable).
             // The BE itself doesn't move, so the world displacement is the pure local delta.
             if (entry != null && entry.prevVerts != null && entry.prevVerts.length == capture.verts.size()) {
-                disp = buildDisp(capture.verts.elements(), capture.verts.size(), entry.prevVerts, 0f, 0f, 0f);
+                dispAddr = uploadDeformation(ctx, build, capture.verts.elements(), entry.prevVerts,
+                        capture.verts.size() / 3, 0f, 0f, 0f);
             }
             BeEntry rebuilt = buildBe(ctx, build, be, hash);
             rebuilt.lastSeen = now;
@@ -1339,7 +1317,7 @@ public final class RtEntities {
             recordStaticBlockEntityState(entry, be);
         }
         candidate.preparedEntry = entry;
-        candidate.preparedDisp = disp;
+        candidate.preparedDispAddr = dispAddr;
         return true;
     }
 
@@ -1503,18 +1481,16 @@ public final class RtEntities {
     }
 
     /** Emit a cached block entity into this frame: its geometry-table entry + a TLAS instance (no GPU build). */
-    private void emitBe(RtContext ctx, FrameBuild build, BeEntry e, float[] disp, int rbx, int rby, int rbz) {
+    private void emitBe(RtContext ctx, FrameBuild build, BeEntry e, long dispAddr, int rbx, int rby, int rbz) {
         if (build.full()) {
             return;
         }
         beginBuildIfNeeded(ctx, build);
-        // disp is non-null only for a BE whose mesh changed this frame (chest lid / spawner); a static BE
-        // passes null ⇒ dispAddr 0 ⇒ no MV. The disp buffer is a per-frame transient, so a BE that stops
-        // animating reverts to MV 0 next frame.
-        long dispAddr = uploadDisp(ctx, build, disp);
+        // Preparation wrote motion directly to the frame arena before sorting. A static BE
+        // carries address zero, never a stale address from a previous animation frame.
         writeTableEntry(build, e.primAddr, e.indexAddr, e.uvAddr, dispAddr, 0f, 0f, 0f, e.bucketTris, false);
         // Block-local mesh placed by a translate-only instance transform (blockPos − rebase), like terrain.
-        float[] xform = build.lists.translation(e.bx - rbx, e.by - rby, e.bz - rbz);
+        float[] xform = build.lists.transforms.translation(e.bx - rbx, e.by - rby, e.bz - rbz);
         build.instances.add(new RtAccel.Instance(xform, e.accel.deviceAddress,
                 ENTITY_BIT | (build.count & 0x3FFFFF), 0xFF, RtAccel.SBT_ENTITY_OFFSET));
         build.count++;
@@ -1541,9 +1517,9 @@ public final class RtEntities {
             return;
         }
         long now = RtComposite.frameCounter();
-        Iterator<Map.Entry<Long, BeEntry>> it = beCache.entrySet().iterator();
+        Iterator<BeEntry> it = beCache.values().iterator();
         while (it.hasNext()) {
-            BeEntry e = it.next().getValue();
+            BeEntry e = it.next();
             if (now - e.lastSeen < KEEP_FRAMES) {
                 continue;
             }
@@ -1632,7 +1608,7 @@ public final class RtEntities {
         } finally {
             RtFrameStats.FRAME.endStage("entity.capture.rigidReuse.equal", equalStart);
         }
-        float[] localTransform = IDENTITY;
+        float[] transform = null;
         if (!equal) {
             long now = RtComposite.frameCounter();
             if (now < ea.retryYawFitAfter) {
@@ -1640,11 +1616,12 @@ public final class RtEntities {
             }
             long yawStart = RtFrameStats.FRAME.startStage();
             try {
-                localTransform = fitYawTransform(ea.refVerts, capture.verts.elements(), ea.refVertCount);
+                transform = build.lists.transforms.fitYaw(ea.refVerts, capture.verts.elements(),
+                        ea.refVertCount, placeX, placeY, placeZ);
             } finally {
                 RtFrameStats.FRAME.endStage("entity.capture.rigidReuse.yaw", yawStart);
             }
-            if (localTransform == null) {
+            if (transform == null) {
                 RtFrameStats.FRAME.count("entityRigidFitFailures", 1);
                 ea.retryYawFitAfter = now + 8L;
                 return false;
@@ -1662,7 +1639,9 @@ public final class RtEntities {
         } finally {
             RtFrameStats.FRAME.endStage("entity.capture.rigidReuse.shade", shadeStart);
         }
-        beginBuildIfNeeded(ctx, build);
+        if (equal) {
+            transform = build.lists.transforms.translation(placeX, placeY, placeZ);
+        }
         ea.lastSeen = RtComposite.frameCounter();
         if (ea.refSlot == null) {
             throw new IllegalStateException("Rigid entity reuse lost its owning slot");
@@ -1671,59 +1650,12 @@ public final class RtEntities {
         writeTableEntry(build, ea.refPrimAddr, ea.refIndexAddr, ea.refUvAddr,
                 motion.dispAddr, motion.rigidX, motion.rigidY, motion.rigidZ, ea.refBucketTris,
                 RtDynamicLights.INSTANCE.isActiveEmitterEntity(entityId));
-        build.instances.add(new RtAccel.Instance(placeTransform(localTransform, placeX, placeY, placeZ),
+        build.instances.add(new RtAccel.Instance(transform,
                 ea.refAccel.deviceAddress,
                 ENTITY_BIT | (build.count & 0x3FFFFF), mask, RtAccel.SBT_ENTITY_OFFSET));
         build.count++;
         RtFrameStats.FRAME.count("entityReuse", 1);
         return true;
-    }
-
-    /**
-     * Fit {@code cur ≈ R_yaw·ref + t} in entity-local space. Exact local equality is handled before this
-     * method; this slower centroid/yaw fit covers dropped-item spin and minecarts. Pitch/roll and skeletal
-     * deformation take the full path.
-     */
-    private static float[] fitYawTransform(float[] ref, float[] cur, int vc) {
-        // Centroid-align, then the least-squares rotation angle about Y for
-        // x' = x·cos + z·sin, z' = −x·sin + z·cos is atan2(Σ(cx·rz − cz·rx), Σ(cx·rx + cz·rz)).
-        float crx = 0f, cry = 0f, crz = 0f, ccx = 0f, ccy = 0f, ccz = 0f;
-        for (int i = 0; i < vc; i++) {
-            crx += ref[i * 3];
-            cry += ref[i * 3 + 1];
-            crz += ref[i * 3 + 2];
-            ccx += cur[i * 3];
-            ccy += cur[i * 3 + 1];
-            ccz += cur[i * 3 + 2];
-        }
-        float inv = 1f / vc;
-        crx *= inv; cry *= inv; crz *= inv;
-        ccx *= inv; ccy *= inv; ccz *= inv;
-        double a = 0.0, b = 0.0;
-        for (int i = 0; i < vc; i++) {
-            float rx = ref[i * 3] - crx, rz = ref[i * 3 + 2] - crz;
-            float cx = cur[i * 3] - ccx, cz = cur[i * 3 + 2] - ccz;
-            a += (double) cx * rx + (double) cz * rz;
-            b += (double) cx * rz - (double) cz * rx;
-        }
-        float cos = (float) Math.cos(Math.atan2(b, a));
-        float sin = (float) Math.sin(Math.atan2(b, a));
-        for (int i = 0; i < vc; i++) {
-            float rx = ref[i * 3] - crx, ry = ref[i * 3 + 1] - cry, rz = ref[i * 3 + 2] - crz;
-            float ex = (rx * cos + rz * sin) - (cur[i * 3] - ccx);
-            float ey = ry - (cur[i * 3 + 1] - ccy);
-            float ez = (-rx * sin + rz * cos) - (cur[i * 3 + 2] - ccz);
-            if (Math.abs(ex) > RIGID_FIT_EPS || Math.abs(ey) > RIGID_FIT_EPS || Math.abs(ez) > RIGID_FIT_EPS) {
-                return null;
-            }
-        }
-        // p_out = R·(p − cr) + cc  ⇒  t = cc − R·cr.
-        float rcx = crx * cos + crz * sin;
-        float rcz = -crx * sin + crz * cos;
-        return new float[] {
-                cos, 0, sin, ccx - rcx,
-                0,   1, 0,   ccy - cry,
-                -sin, 0, cos, ccz - rcz};
     }
 
     private static boolean positionsBitwiseEqual(float[] a, float[] b, int size) {
@@ -1733,20 +1665,6 @@ public final class RtEntities {
             }
         }
         return true;
-    }
-
-    private static float[] translationTransform(float x, float y, float z) {
-        return new float[] {1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, z};
-    }
-
-    private static float[] placeTransform(float[] local, float x, float y, float z) {
-        if (local == IDENTITY) {
-            return translationTransform(x, y, z);
-        }
-        return new float[] {
-                local[0], local[1], local[2], local[3] + x,
-                local[4], local[5], local[6], local[7] + y,
-                local[8], local[9], local[10], local[11] + z};
     }
 
     /**
@@ -1780,12 +1698,6 @@ public final class RtEntities {
      * {@code entityId} ≥ 0 → refit path (persistent updatable AS keyed by id); {@code < 0} (refit disabled)
      * → transient one-shot full BUILD. Used by the animated-entity pass; block entities use {@link #buildBe}.
      */
-    private void appendCapture(RtContext ctx, FrameBuild build, float[] disp, int entityId, int instanceBit, int mask) {
-        beginBuildIfNeeded(ctx, build);
-        appendCapture(ctx, build, new Motion(uploadDisp(ctx, build, disp), 0f, 0f, 0f),
-                entityId, instanceBit, mask, IDENTITY);
-    }
-
     private void appendCapture(RtContext ctx, FrameBuild build, Motion motion, int entityId, int instanceBit, int mask,
                                float[] instanceTransform) {
         beginBuildIfNeeded(ctx, build);
@@ -1941,17 +1853,6 @@ public final class RtEntities {
         return Math.max(required, grown);
     }
 
-    /** Upload a per-vertex displacement array into this frame slot's motion arena; returns 0 if null. */
-    private long uploadDisp(RtContext ctx, FrameBuild build, float[] disp) {
-        if (disp == null) {
-            return 0L;
-        }
-        beginBuildIfNeeded(ctx, build);
-        MotionSlice slice = build.motion.allocate(ctx, (long) disp.length * Float.BYTES);
-        MemoryUtil.memFloatBuffer(slice.mapped, disp.length).put(disp, 0, disp.length);
-        return slice.deviceAddress;
-    }
-
     /** Upload a reusable primitive list without first copying its backing into a right-sized array. */
     private long uploadDisp(RtContext ctx, FrameBuild build, FloatArrayList disp) {
         int size = disp.size();
@@ -2069,7 +1970,7 @@ public final class RtEntities {
                 vertCount, packed.indices(), packed.bucketTris(), hx, hy, hz);
         writeTableEntry(build, primAddr, indexAddr, uvAddr, motion.dispAddr,
                 motion.rigidX, motion.rigidY, motion.rigidZ, packed.bucketTris(), false);
-        build.instances.add(new RtAccel.Instance(build.lists.translation(cx, cy, cz), accel.deviceAddress,
+        build.instances.add(new RtAccel.Instance(build.lists.transforms.translation(cx, cy, cz), accel.deviceAddress,
                 PARTICLE_BIT | (build.count & 0x3FFFFF), PARTICLE_MASK, RtAccel.SBT_ENTITY_OFFSET));
         build.count++;
     }
