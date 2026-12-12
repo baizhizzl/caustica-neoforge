@@ -1,6 +1,7 @@
 // CPU-callable probes of the helpers used by the actual HDR compositor shader.
 import gui_blend_math;
 import display_color;
+import display_detail;
 
 bool rgbNear(float3 actual, float3 expected, float tolerance = 1.0e-5) {
     return all(abs(actual - expected) <= tolerance);
@@ -87,4 +88,85 @@ export __extern_cpp uint testPqDither() {
     }
     if (amplitude < 0.0004 || amplitude > 0.5 / 1023.0 + 1.0e-7) return 4u;
     return abs(total / 256.0) < 0.00002 ? 0u : 8u;
+}
+
+export __extern_cpp uint testDisplayBlack(float look, float sdr, float pq500, float pq1000,
+                                          float pq2000, float pq4000) {
+    bool black = displayBlackShelf(float3(look));
+    if (!black || !(sdr > 0.0 && pq1000 > 0.0)) return 1u;
+    float pq[4] = { pq500, pq1000, pq2000, pq4000 };
+    const float gamma[4] = { 0.1, 0.5, 1.0, 5.0 };
+    for (int i = 0; i < 4; i++) {
+        float3 code = displayGammaSdr(float3(sdr), gamma[i], black);
+        if (any(ditherSdr8Bit(code, int2(i, 1)) != 0.0)) return 2u;
+        for (int j = 0; j < 4; j++) {
+            float3 hdr = displayGammaHdr(float3(pq[j]), gamma[i], float(500 << j), black);
+            if (any(ditherPq10Bit(hdr, int2(i, j)) != 0.0)) return 4u;
+        }
+    }
+    // An authored lift may be chromatic, even if two channels are still on the zero shelf.
+    bool lifted = displayBlackShelf(float3(0.0, 0.01, 0.0));
+    if (lifted || !rgbNear(displayGammaSdr(float3(0.25), 1.0, lifted), float3(0.25))) return 8u;
+    if (!rgbNear(displayGammaHdr(float3(0.125), 1.0, 1000.0, lifted), float3(0.125))) return 16u;
+    if (displayGammaSdr(float3(0.25), 0.5, lifted).x <= 0.25
+            || displayGammaHdr(float3(0.125), 0.5, 1000.0, lifted).x <= 0.125) return 32u;
+    return 0u;
+}
+
+export __extern_cpp uint testSdrDither() {
+    float3 solid = float3(0.0, 81.0, 255.0);
+    float total = 0.0;
+    for (int i = 0; i < 1024; ++i) {
+        int2 pos = int2(i % 32, i / 32);
+        if (any(ditherSdr8Bit(float3(0.0), pos) != 0.0)) return 8u;
+        if (any(round(ditherSdr8Bit(solid / 255.0, pos) * 255.0) != solid)) return 1u;
+        float3 code = ditherSdr8Bit(float3(87.25 / 255.0), pos) * 255.0;
+        if (any(code != code.xxx) || abs(code.x - 87.25) > 0.50001) return 2u;
+        total += round(code.x);
+    }
+    return abs(total / 1024.0 - 87.25) < 0.01 ? 0u : 4u;
+}
+
+export __extern_cpp uint testSharpen() {
+    float4 taps = float4(0.3, 0.4, 0.5, 0.6);
+    if (sharpenScale(0.5, taps, 0.0) != 1.0) return 1u;
+    if (abs(sharpenScale(0.5, taps, 0.001) - 1.0) > 0.0003) return 2u;
+    if (sharpenScale(0.5, float4(-1.0, 0.4, 0.5, 0.6), 1.0) != 1.0) return 4u;
+    if (abs(sharpenScale(0.00003, float4(0.00003), 1.0) - 1.0) > 1.0e-5) return 8u;
+    float previous = 1.0;
+    for (int i = 1; i <= 100; ++i) {
+        float scale = sharpenScale(0.5, taps, float(i) / 100.0);
+        if (!(scale >= previous && scale <= 1.44001)) return 16u;
+        previous = scale;
+    }
+    return previous > 1.05 ? 0u : 32u;
+}
+
+export __extern_cpp uint testVibrance() {
+    float3 colored = float3(0.95, 0.41, 0.01);
+    float3 vivid = vibranceAcesCg(colored, 2.0);
+    if (any(vivid < 0.0) || vivid.b > 1.0e-6 || vivid.r <= colored.r) return 1u;
+    if (abs(dot(vivid - colored, DISPLAY_AP1_LUMA)) > 1.0e-5) return 2u;
+    float hue = (vivid.r - vivid.g) / (vivid.r - vivid.b);
+    if (abs(hue - (colored.r - colored.g) / (colored.r - colored.b)) > 1.0e-5) return 4u;
+    if (!rgbNear(vibranceAcesCg(float3(1.0, 0.2, 0.0), 2.0), float3(1.0, 0.2, 0.0))) return 8u;
+    return rgbNear(vibranceAcesCg(float3(0.0), 2.0), float3(0.0)) ? 0u : 16u;
+}
+
+export __extern_cpp uint testPairedTent() {
+    // Compare all four basis impulses for each axis, not just a constant image.
+    // A separable outer product then covers every source texel of the 2D kernel.
+    for (int i = 0; i < 257; ++i) {
+        float2 pos = float2(-0.5 + float(i) / 257.0, 3.0 + float(i) / 256.0);
+        float2 a, b, w;
+        pairedTent(pos, a, b, w);
+        float2 f = frac(pos);
+        float2 t = a - floor(pos) + 1.0;
+        float2 u = b - floor(pos) - 1.0;
+        if (any(abs((1.0 - w) * (1.0 - t) - (1.0 - f) * 0.25) > 1.0e-6)) return 1u;
+        if (any(abs((1.0 - w) * t - (2.0 - f) * 0.25) > 1.0e-6)) return 2u;
+        if (any(abs(w * (1.0 - u) - (1.0 + f) * 0.25) > 1.0e-6)) return 4u;
+        if (any(abs(w * u - f * 0.25) > 1.0e-6)) return 8u;
+    }
+    return 0u;
 }

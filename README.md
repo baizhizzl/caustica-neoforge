@@ -28,7 +28,9 @@ Caustica 是基于 Vulkan 硬件光线追踪的路径追踪渲染模组，用实
 | 图形后端 | **Vulkan**（需在视频设置中启用） |
 | 显卡与驱动 | 支持 Vulkan 硬件光线追踪（Ray Tracing） |
 
-- **DLSS 功能**：需要 NVIDIA RTX 系列显卡及对应驱动。Windows x64 与 Linux x64 原生库已内置于模组 JAR 中，无需单独安装。
+- **DLSS 功能**：需要 NVIDIA RTX 系列显卡及对应驱动。JAR 内置 Windows x64 和 Linux x64 的 NGX 组件，但仍依赖系统运行库：
+  - Windows x64：建议安装最新版 [Microsoft Visual C++ v14 可再发行程序包（x64）](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist?view=msvc-170)，提供 `MSVCP140.dll` 和 `VCRUNTIME140.dll`。
+  - Linux x64：仓库内置的 `libngxshim.so` 需要 glibc 2.34 或更新版本，以及提供 `GLIBCXX_3.4.21` 的 libstdc++。自行编译的版本可能有不同要求。
 - **HDR 输出**：需要 HDR 显示器并在系统设置中开启 HDR；Linux 下需运行在支持 HDR 的原生 Wayland 会话下。
 - **材质包**：推荐搭配 [SPBR](https://modrinth.com/resourcepack/spbr) 等 LabPBR 资源包以获得完整材质效果。
 
@@ -44,6 +46,7 @@ Caustica 是基于 Vulkan 硬件光线追踪的路径追踪渲染模组，用实
 - 本模组仅需在**客户端**安装。
 - 开启 **DLSS 帧生成**时，请同时开启**垂直同步（VSync）**，否则生成帧无法按稳定节奏输出。
 - 若游戏崩溃后自动回退到 OpenGL 后端，重启后请重新在视频设置中切回 Vulkan。
+- 如果 DLSS 不可用，在游戏目录的 `logs/latest.log` 中搜索 `NGX init failed; DLSS features disabled`，查看其后的异常信息。若提示缺少 DLL 或系统库版本不符，请先检查上述运行库。
 - Linux / Windows 下若启动时因 NVIDIA NGX 初始化栈深较大而出现栈溢出（`StackOverflowError`），请在启动器 JVM 参数中添加 `-Xss16m`。
 
 ## 兼容性
@@ -66,7 +69,12 @@ Caustica 会接管世界渲染管线，因此与修改世界渲染、着色器�
 
 # 启动测试客户端
 ./gradlew runClient
+
+# 仅限本地用 RenderDoc / Nsight 调试着色器
+./gradlew runClient -PcausticaShaderDebug=true
 ```
+
+默认构建不在 SPIR-V 中嵌入调试源码和绝对路径。调试模式会写入这些信息，请勿分发调试产物。重新执行 `./gradlew build` 即可恢复默认构建，无需手动清理。
 
 Windows PowerShell 下使用 `.\gradlew.bat`。原生 NGX shim 的编译说明见 [docs/developer_guide.md](docs/developer_guide.md)，与上游的同步记录见 [UPSTREAM.md](UPSTREAM.md)，移植层性能参数说明见 [PERFORMANCE.md](PERFORMANCE.md)。
 

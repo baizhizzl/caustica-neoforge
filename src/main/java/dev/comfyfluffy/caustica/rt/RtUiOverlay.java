@@ -20,6 +20,7 @@ public final class RtUiOverlay {
     private static final Vector4f WHITE_MASK = new Vector4f(1.0f, 1.0f, 1.0f, 0.0f);
 
     private static TextureTarget overlay;
+    private static long overlayGeneration;
     private static final FrameState frameState = new FrameState();
     private static boolean compositeFailed;
     // The overlay is cleared once per frame, before the first thing that renders into it (RT world overlays,
@@ -100,6 +101,10 @@ public final class RtUiOverlay {
 
     public static int overlayHeight() {
         return overlay != null ? overlay.height : 0;
+    }
+
+    static long overlayGeneration() {
+        return overlayGeneration;
     }
 
     /** The overlay color image view, for the HDR composite compute pass (0 if not available). */
@@ -304,8 +309,10 @@ public final class RtUiOverlay {
     private static TextureTarget ensureSized(RenderTarget main) {
         if (overlay == null) {
             overlay = new TextureTarget("caustica UI overlay", main.width, main.height, GpuFormat.RGBA8_UNORM, GpuFormat.D32_FLOAT);
+            overlayGeneration++;
         } else if (overlay.width != main.width || overlay.height != main.height) {
             overlay.resize(main.width, main.height);
+            overlayGeneration++;
         }
         return overlay;
     }

@@ -46,7 +46,7 @@ public final class RtHdrCompositePipeline {
     private final long[] descriptorSets;
     private final long pipelineLayout;
     private final long pipeline;
-    private final long[][] boundImages = new long[SET_COUNT][5];
+    private final Binding[] boundImages = new Binding[SET_COUNT];
     private boolean destroyed;
 
     private RtHdrCompositePipeline(RtContext ctx, long dsl, long pool, long[] sets, long layout, long pipeline) {
@@ -56,6 +56,7 @@ public final class RtHdrCompositePipeline {
         this.descriptorSets = sets;
         this.pipelineLayout = layout;
         this.pipeline = pipeline;
+        for (int i = 0; i < SET_COUNT; i++) boundImages[i] = new Binding();
     }
 
     public static RtHdrCompositePipeline create(RtContext ctx) {
@@ -132,15 +133,44 @@ public final class RtHdrCompositePipeline {
         }
     }
 
+    /** Cached per immutable descriptor set. The overlay/coverage owner can resize independently. */
+    static final class Binding {
+        private long hdr, source, output, coverage, sampler, guiGeneration;
+
+        boolean matches(long hdr, long source, long output, long coverage, long sampler, long guiGeneration) {
+            return this.hdr != 0L && this.hdr == hdr && this.source == source && this.output == output
+                    && this.coverage == coverage && this.sampler == sampler && this.guiGeneration == guiGeneration;
+        }
+
+        void remember(long hdr, long source, long output, long coverage, long sampler, long guiGeneration) {
+            this.hdr = hdr;
+            this.source = source;
+            this.output = output;
+            this.coverage = coverage;
+            this.sampler = sampler;
+            this.guiGeneration = guiGeneration;
+        }
+
+        void invalidate() {
+            hdr = 0L;
+        }
+    }
+
+    /** Called after device idle before replacing HDR, HUD-less or resolved UI resources. */
+    public void invalidateOutputBindings() {
+        for (Binding bound : boundImages) bound.invalidate();
+    }
+
     /** Bind the in-place HDR image (storage) and the overlay (combined image sampler, GENERAL layout). */
-    public void setImages(int slot, long hdrImageView, long sourceView, long uiOutputView, long coverageView, long sampler) {
-        long[] bound = boundImages[slot];
-        if (bound[0] == hdrImageView && bound[1] == sourceView && bound[2] == uiOutputView && bound[3] == coverageView && bound[4] == sampler) {
+    public void setImages(int slot, long hdrImageView, long sourceView, long uiOutputView,
+                          long coverageView, long sampler, long guiGeneration) {
+        Binding bound = boundImages[slot];
+        if (bound.matches(hdrImageView, sourceView, uiOutputView, coverageView, sampler, guiGeneration)) {
             return;
         }
         // Layers and final FG resolution have different immutable sets. Rebinding at a resource epoch
         // waits for previous submissions; no in-flight command buffer ever observes changed descriptors.
-        if (bound[0] != 0L) ctx.waitIdle();
+        if (bound.hdr != 0L) ctx.waitIdle();
         long descriptorSet = descriptorSets[slot];
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkDescriptorImageInfo.Buffer hdrInfo = VkDescriptorImageInfo.calloc(1, stack);
@@ -164,11 +194,7 @@ public final class RtHdrCompositePipeline {
                     .descriptorCount(1).descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).pImageInfo(coverageInfo);
             VK10.vkUpdateDescriptorSets(ctx.vk(), writes, null);
         }
-        bound[0] = hdrImageView;
-        bound[1] = sourceView;
-        bound[2] = uiOutputView;
-        bound[3] = coverageView;
-        bound[4] = sampler;
+        bound.remember(hdrImageView, sourceView, uiOutputView, coverageView, sampler, guiGeneration);
     }
 
     public void dispatch(VkCommandBuffer cmd, int slot, int width, int height, float uiNits, int mode) {

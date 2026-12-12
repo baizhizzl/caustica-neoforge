@@ -193,11 +193,7 @@ public final class RtComposite {
     private RtImage hdrDisplayImage;
     // Only a fresh HDR world can bypass the SDR target. A PQ surface still converts SDR-only frames.
     private boolean hdrWrittenThisFrame;
-    // Set true once this frame recorded the world trace that produced the guide buffers. Gates DLSS-FG so an
-    // interpolated frame never reprojects against guides left over from a frame that skipped RT.
-    private boolean rtRenderedThisFrame;
-    // Set true once recordFrame has populated the current rrOutput and exposure image; cleared on resize/destroy.
-    private boolean exrSourceReady;
+    private final RtFrameContinuity continuity = new RtFrameContinuity();
     // Captured before the first UI layer touches HDR, then retained through every generated frame.
     private RtImage fgHdrHudlessImage;
     private boolean fgHdrHudlessCaptured;
@@ -222,7 +218,6 @@ public final class RtComposite {
     private int fgInterpW = -1;
     private int fgInterpH = -1;
     private int fgInterpFormat = Integer.MIN_VALUE;
-    private boolean fgReset = true;
     private final Matrix4f fgClipToView = new Matrix4f();
     private final Matrix4f fgClipToPrev = new Matrix4f();
     private final Matrix4f fgPrevToClip = new Matrix4f();
@@ -266,8 +261,7 @@ public final class RtComposite {
     private float frameJitterX;
     private float frameJitterY;
     private boolean mvHasPrev;
-    private float previousWaterWaveTime;
-    private boolean waterWaveTimeValid;
+    private final RtWaveClock waterClock = new RtWaveClock();
     private long atlasSampler;
     private boolean failed;
     private boolean loggedActive;
@@ -354,7 +348,7 @@ public final class RtComposite {
         RtContext ctx = RtContext.currentOrNull();
         Minecraft mc = Minecraft.getInstance();
         if (!enabled() || failed || ctx == null || mc == null || mc.level == null
-                || !exrSourceReady || rrOutput == null || exposure.image() == null
+                || !continuity.canCapture(mc.level, frameCounter) || rrOutput == null || exposure.image() == null
                 || displayW <= 0 || displayH <= 0 || pendingGraphicsUse != null) {
             return null;
         }
@@ -523,8 +517,8 @@ public final class RtComposite {
      */
     public void onRenderStateInvalidated() {
         mvHasPrev = false;
-        waterWaveTimeValid = false;
-        fgReset = true;
+        waterClock.reset();
+        continuity.invalidate();
         resetExposureHistory();
         RtDlssRr.INSTANCE.requestHistoryReset();
         RtDlssFg.INSTANCE.requestHistoryReset();
@@ -572,7 +566,7 @@ public final class RtComposite {
         }
         RtFrameStats.FRAME.beginIfInactive();
         frameCaptured = false;
-        rtRenderedThisFrame = false;
+        continuity.beginFrame();
         hdrWrittenThisFrame = false;
         fgHdrHudlessCaptured = false;
         fgHdrUiReady = false;
@@ -609,7 +603,6 @@ public final class RtComposite {
         frameCounter++; // global frame serial used by remaining per-frame/entity rings and diagnostics
         VulkanDiagnostics.setInFlight("graphics-latest", "frame=" + frameCounter + " size=" + width + "x" + height);
         hdrWrittenThisFrame = false; // set true again below once this frame's HDR display image is written
-        rtRenderedThisFrame = false;
         if (failed) {
             return false;
         }
@@ -685,22 +678,11 @@ public final class RtComposite {
                 return false;
             }
             ensureOutput(ctx, width, height);
-            // ensureOutput's rebuild path (only taken on resize/RR-setting change) already rebinds
-            // displayPipeline's descriptor set; this covers the case ensureOutput early-returned but
-            // hdrToneLut/lookLut may have been hot-swapped just above; setImages is a no-op if the bound
-            // views already match, so this is cheap on every other frame.
-            RtToneLut boundLookLut = lookLut;
-            displayPipeline.setImages(displayImage.view, rrOutput.view, exposure.image().view, hdrDisplayImage.view,
-                    sdrToneLut.view(), sdrToneLut.sampler(), hdrToneLut.view(), hdrToneLut.sampler(),
-                    boundLookLut.view(), boundLookLut.sampler(), bloomLevels[0].view, bloomPipeline.sampler());
-            bloomPipeline.setImages(rrOutput.view, exposure.image().view, bloomLevels);
-            debugPresentPipeline.setImages(displayImage.view, gNormal.view, gAlbedo.view, gDepth.view,
-                    gMotion.view, gSpecAlbedo.view, gSpecMotion.view, rrOutput.view, exposure.image().view,
-                    exposure.stateBuffer());
             // Cheap idempotent check every frame (not just on resize): if the exposure mode is switched
             // manual -> auto at runtime (video settings), the auto-mode histogram/state/pipeline must be
             // allocated before recordFrame's exposure.record() below needs them, or it throws.
             exposure.ensureResources(ctx);
+            bindPostProcessing();
             refreshPipelineShapeIfNeeded(ctx);
             RtPipeline active = ensureWorld(ctx);
             refreshMaterialBindingsIfNeeded(ctx);
@@ -866,6 +848,7 @@ public final class RtComposite {
      */
     public void onResourceReloadStart() {
         reloadInProgress = true;
+        continuity.invalidate();
         materialBindingsReady = false;
         setCelestialUvAtlas(0L);
         RtEntities.INSTANCE.onResourceReload();
@@ -951,7 +934,14 @@ public final class RtComposite {
             return;
         }
         ctx.waitIdle(); // resize is rare; no in-flight frame may use the old image/descriptor
-        exrSourceReady = false;
+        // A driver may recycle identical numeric handles for different image views. Force the
+        // next set of writes even when every cached handle compares equal after this resize.
+        displayPipeline.invalidateOutputBindings();
+        bloomPipeline.invalidateOutputBindings();
+        debugPresentPipeline.invalidateOutputBindings();
+        exposure.invalidateOutputBindings();
+        if (hdrCompositePipeline != null) hdrCompositePipeline.invalidateOutputBindings();
+        continuity.invalidate();
         if (displayImage != null) {
             displayImage.destroy();
             displayImage = null;
@@ -1022,14 +1012,17 @@ public final class RtComposite {
         gSpecMotion = ctx.createStorageImage(renderW, renderH, VK10.VK_FORMAT_R16G16_SFLOAT, "guide specular motion " + renderW + "x" + renderH);
         // Display-res RT image the display mapper reads. Always present (DLSS-RR target, or blit-upscale fallback).
         rrOutput = ctx.createStorageImage(width, height, VK10.VK_FORMAT_R16G16B16A16_SFLOAT, "DLSS-RR output " + width + "x" + height);
-        exposure.ensureResources(ctx);
 
         mvHasPrev = false; // recreated images -> first MV frame is zero
-        waterWaveTimeValid = false;
+        waterClock.reset();
         if (worldPipeline != null) {
             worldPipeline.setStorageImage(output.view);
             bindGuideImages();
         }
+    }
+
+    // Also refresh hot-swapped tone LUTs and exposure state on frames without a resize.
+    private void bindPostProcessing() {
         RtToneLut boundLookLut = lookLut;
         displayPipeline.setImages(displayImage.view, rrOutput.view, exposure.image().view, hdrDisplayImage.view,
                 sdrToneLut.view(), sdrToneLut.sampler(), hdrToneLut.view(), hdrToneLut.sampler(),
@@ -1083,30 +1076,35 @@ public final class RtComposite {
             ctx.submitSync(c -> RtDlssRr.INSTANCE.ensureFeature(c.address(), renderW, renderH, displayW, displayH));
         }
         boolean rrReady = rrPath && RtDlssRr.INSTANCE.featureReadyFor(renderW, renderH, displayW, displayH);
+        RtFramePlan plan = RtFramePlan.create(debugView(), rrPath, rrReady,
+                CausticaConfig.Rt.Fg.ENABLED.value(), exposure.isAutoMode(), CausticaConfig.Rt.Hdr.enabled(),
+                LOOK.bloom().strength() * CausticaConfig.Rt.Visuals.BLOOM_SCALE.value() / bloomLevels.length);
         var encoder = (VulkanCommandEncoder) ((CommandEncoderAccessor) RenderSystem.getDevice().createCommandEncoder()).caustica$getBackend();
         RtGpuExecutor gpuExecutor = ctx.gpuExecutor();
         // Reserve the graphics-use value that guards this frame's reusable TLAS and entity resources.
         RtGpuExecutor.GraphicsUse graphicsUse = gpuExecutor.beginGraphicsUse(encoder);
-        RtGpuExecutor.GraphicsUseWaiter graphicsUseWaiter = gpuExecutor.graphicsUseWaiter();
-        // Reuse a completed readback slot, then latch one pre-exposure value for both raygen and resolve.
-        // This belongs after the timeline snapshot and before any world push data is written.
-        exposure.beginFrame(graphicsUseWaiter);
         pendingGraphicsUse = graphicsUse;
         boolean executed = false;
-        boolean skyStaticBaked = false;
+        boolean skyStaticBaked;
         RtEntities.FrameEntities frameEntities = null;
         RtAccel.PreparedTlas frameTlas;
         try {
+            // Every operation after reservation belongs inside the abort boundary, including
+            // the timeline query and exposure readback, both of which can throw.
+            RtGpuExecutor.GraphicsUseWaiter graphicsUseWaiter = gpuExecutor.graphicsUseWaiter();
+            // Reuse a completed readback slot, then latch one pre-exposure value for both raygen and resolve.
+            // This belongs after the timeline snapshot and before any world push data is written.
+            exposure.beginFrame(graphicsUseWaiter);
             VkCommandBuffer cmd = encoder.allocateAndBeginTransientCommandBuffer();
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_COMMAND_BUFFER, cmd.address(), "composite command buffer");
-            int debugView = debugView();
             RtTerrain terrain = RtTerrain.currentOrNull();
-            try (MemoryStack stack = MemoryStack.stackPush(); RtDebugLabels.Scope frameLabel = RtDebugLabels.scope(ctx, cmd, "composite frame")) {
+            try (MemoryStack stack = MemoryStack.stackPush();
+                 RtDebugLabels.Scope frameLabel = RtDebugLabels.scope(ctx, cmd, "composite frame")) {
                 // RR drives the upscale: trace + jitter at render res, DLSS-RR denoises+upscales to display.
                 // A debug view observes this ordinary path; it never changes jitter or disables RR.
                 float jitterX = 0f;
                 float jitterY = 0f;
-                if (rrReady) {
+                if (plan.reconstruct()) {
                     CausticaJitter.INSTANCE.prepare(renderW, renderH, displayW);
                     jitterX = CausticaJitter.INSTANCE.jitterPixelsX() * jitterSignX();
                     jitterY = CausticaJitter.INSTANCE.jitterPixelsY() * jitterSignY();
@@ -1114,7 +1112,6 @@ public final class RtComposite {
                 frameJitterX = jitterX;
                 frameJitterY = jitterY;
 
-                boolean rrDone = false;
                 // Select the next BDA ring slot; the generated WorldPushData serializer fills it once all
                 // frame-derived values (including entity addresses and block-breaking entries) are known.
                 pushSlot = (pushSlot + 1) % PUSH_RING;
@@ -1122,325 +1119,31 @@ public final class RtComposite {
                 graphicsUseWaiter.await(selectedPushSlot.graphicsUse);
                 selectedPushSlot.graphicsUse.mark(graphicsUse);
                 RtBuffer pushBuf = selectedPushSlot.buffer;
-                ByteBuffer push = MemoryUtil.memByteBuffer(pushBuf.mapped, WORLD_PUSH_SIZE);
-                frameInvViewProj.set(frameProjection).mul(frameViewRotation).invert();
-                // flags: camera-in-water (so the path tracer starts in the water medium when the eye is
-                // submerged, fixing the air→water first-segment orientation) and animated water normals.
-                // Bit 1 remains unused to avoid conflicting with stale external readers.
-                int flags = 0;
-                var level = Minecraft.getInstance().level;
-                if (level != null) {
-                    cameraBlockPos.set(Mth.floor(camX), Mth.floor(camY), Mth.floor(camZ));
-                    // Height-aware, mirroring vanilla's own Camera.getFluidInCamera(): a plain block-granular
-                    // test wrongly flags the eye submerged anywhere in a water column's top block, even well
-                    // above its actual surface (shallow/flowing water, or standing with your head just over a
-                    // source block).
-                    FluidState fs = level.getFluidState(cameraBlockPos);
-                    if (fs.is(FluidTags.WATER) && camY < cameraBlockPos.getY() + fs.getHeight(level, cameraBlockPos)) {
-                        flags |= 0b01;
-                    }
-                }
-                if (waterWaves()) {
-                    flags |= 0b10000; // animated water wave normals
-                }
-                boolean specGuidesNeeded = rrPath || debugView != 0;
-                boolean transmissionGuidesNeeded = specGuidesNeeded
-                        || CausticaConfig.Rt.Fg.ENABLED.value()
-                        || exposure.isAutoMode();
-                if (specGuidesNeeded) {
-                    flags |= 0b100000; // WORLD_FLAG_SPEC_GUIDES
-                }
-                if (transmissionGuidesNeeded) {
-                    flags |= 0b1000000; // WORLD_FLAG_TRANSMISSION_GUIDES
-                }
 
-                // Water parameters: camera-biome tint plus wrapped animation time. Per-water-body tint
-                // comes from the primitive; this is the fallback for a camera already inside the medium.
-                float wtr = 0.25f, wtg = 0.46f, wtb = 0.9f; // neutral ocean-ish default if no level/biome
-                if (level != null) {
-                    int wc = BiomeColors.getAverageWaterColor(level, cameraBlockPos);
-                    wtr = ((wc >> 16) & 0xFF) / 255f;
-                    wtg = ((wc >> 8) & 0xFF) / 255f;
-                    wtb = (wc & 0xFF) / 255f;
-                }
-                float waterWaveTime = (float) (System.nanoTime() / 1.0e9 % 3600.0);
-                float waterWaveDelta = waterWaveTime - previousWaterWaveTime;
-                // A first frame, long pause, or one-hour phase wrap has no adjacent wave frame to reproject.
-                // Use the current phase so the reflection MV is neutral instead of manufacturing a huge jump.
-                float priorWaterWaveTime = waterWaveTimeValid
-                        && waterWaveDelta >= 0f && waterWaveDelta <= 0.25f
-                        ? previousWaterWaveTime : waterWaveTime;
-                previousWaterWaveTime = waterWaveTime;
-                waterWaveTimeValid = true;
-                Float4 waterParams = linearAcesCgFromSrgb(wtr, wtg, wtb, waterWaveTime);
-                // Wave-domain anchor: the terrain rebase origin reduced mod 4096 (kept small for shader
-                // float precision). hitPos.xz (rebased) + anchor reconstructs a world-pinned coordinate, so the
-                // ripple pattern stays fixed in the world as the player moves and the rebase origin shifts.
-                Float4 waterAnchor = new Float4(terrain.blockX & WATER_ANCHOR_MASK,
-                        terrain.blockZ & WATER_ANCHOR_MASK, priorWaterWaveTime, 0f);
-
-                // Terrain publications carry a revision; the TLAS ring caches that static range. Dynamic
-                // instances and inline BLAS mutations decide whether this slot needs a full BUILD.
-                // Graphics-timeline completion guards TLAS reuse and retired terrain generations.
                 // Entity BLASes are built inline below and merged into the per-frame TLAS. geomTableAddr
                 // feeds the hit shader entity path (per-prim normal/tint) and motion vectors.
                 // Dynamic lights run first: this frame's selected emitters assign the per-entity hardware
                 // shadow-group exclusion bits and active-emitter flags consumed by the entity TLAS build.
                 DynamicLight[] dynamicLights = RtDynamicLights.INSTANCE.collectFrame(
                         terrain, camX, camY, camZ, frameCounter);
-                RtEntities.FrameEntities fe = RtEntities.INSTANCE.beginFrame(ctx, terrain.staticInstances(),
+                frameEntities = RtEntities.INSTANCE.beginFrame(ctx, terrain.staticInstances(),
                         terrain.blockX, terrain.blockY, terrain.blockZ, camX, camY, camZ, frameProjection, frameViewRotation);
-                frameEntities = fe;
-                // Block-breaking overlay: resolves each destroy-stage RenderType's texture into the
-                // SAME bindless entity-texture array (destroy_stage_N.png is a standalone Sampler0 texture,
-                // not a block-atlas sprite — see ModelBakery.BREAKING_LOCATIONS/DESTROY_TYPES), so any newly
-                // resolved slot rides along with the uploadPending() call right below.
-                BreakEntry[] breaking = breakingEntries(terrain);
-                int worldSeaLevel = level != null ? level.getSeaLevel() : 63;
-                float volumetricStrength = CausticaConfig.Rt.Visuals.VOLUMETRIC_FOG.value()
-                        ? CausticaConfig.Rt.Visuals.VOLUMETRIC_INTENSITY.value() : 0.0f;
-                float msGgxStrength = CausticaConfig.Rt.Visuals.MULTISCATTER_GGX.value() ? 1.0f : 0.0f;
-                Float4 visualParams0 = new Float4(
-                        volumetricStrength,
-                        CausticaConfig.Rt.DynamicLights.MAX_DISTANCE.value(),
-                        CausticaConfig.Rt.Visuals.CAUSTICS_INTENSITY.value(),
-                        msGgxStrength);
-                Float4 visualParams1 = new Float4(
-                        CausticaConfig.Rt.Visuals.HAZE_DENSITY.value(),
-                        CausticaConfig.Rt.Visuals.HAZE_HEIGHT_FALLOFF.value(),
-                        (float) (worldSeaLevel - terrain.blockY),
-                        CausticaConfig.Rt.Visuals.UNDERWATER_SCATTER.value());
-                SkyPush sky = skyPush();
-                RtLightSamplePool.Plan lightPlan = RtLightSamplePool.plan(CausticaConfig.Rt.Lights.PRESAMPLING.value(),
-                        terrain.lightCount(), CausticaConfig.Rt.Lights.RIS_CANDIDATES.value(),
-                        terrain.lightGridDimX(), terrain.lightGridDimY(), terrain.lightGridDimZ(),
-                        camX - terrain.blockX, camY - terrain.blockY, camZ - terrain.blockZ,
-                        terrain.lightGridOriginX(), terrain.lightGridOriginY(), terrain.lightGridOriginZ(), 16.0);
-                if (lightPlan.active() && lightPresampling == null) lightPresampling = RtLightPresampling.create(ctx);
-                long lightPoolAddress = lightPlan.active() ? lightPresampling.address() : 0L;
-                new WorldPushData(
-                        frameInvViewProj,
-                        new Float3((float) (camX - terrain.blockX), (float) (camY - terrain.blockY),
-                                (float) (camZ - terrain.blockZ)),
-                        (int) frameCounter,
-                        mvPushMatrix,
-                        new Float3(mvCamDeltaX, mvCamDeltaY, mvCamDeltaZ),
-                        spp(),
-                        new Float2(jitterX, jitterY),
-                        flags,
-                        maxBounces(),
-                        sky.celestial(),
-                        sky.look0(),
-                        sky.look1(),
-                        sky.look2(),
-                        sky.look3(),
-                        sky.sunUv(),
-                        sky.moonUv(),
-                        waterParams,
-                        waterAnchor,
-                        mvCurProjView,
-                        breaking.length,
-                        breaking,
-                        // RIS emitter NEE: candidate count (0 = emitter NEE off; the shader also requires
-                        // lightCount > 0, so an empty buffer leaves only direct-hit emission). The 64-bit
-                        // light buffer device addresses themselves live in the inline push-constant block.
-                        new Float4(terrain.lightRebaseOffsetX(), terrain.lightRebaseOffsetY(),
-                                terrain.lightRebaseOffsetZ(), terrain.lightInvGlobalPowerSum()),
-                        new Float4(terrain.lightGridOriginX(), terrain.lightGridOriginY(), terrain.lightGridOriginZ(), 16f),
-                        new Int4(terrain.lightGridDimX(), terrain.lightGridDimY(), terrain.lightGridDimZ(), 0),
-                        new Int4(lightPlan.originX(), lightPlan.originY(), lightPlan.originZ(),
-                                lightPlan.active() ? RtLightSamplePool.GLOBAL_SAMPLES : 0),
-                        new Int4(lightPlan.dimX(), lightPlan.dimY(), lightPlan.dimZ(), RtLightSamplePool.LOCAL_SAMPLES),
-                        terrain.lightCount(),
-                        CausticaConfig.Rt.Lights.RIS_CANDIDATES.value(),
-                        CausticaConfig.Rt.Lights.indirectRisCandidates(),
-                        // Must be the SAME value the exposure resolve divides out this frame (it reads it
-                        // from the same RtExposure accessor), or the two stop cancelling.
-                        exposure.preExposure(),
-                        dynamicLights.length,
-                        dynamicLights,
-                        visualParams0,
-                        visualParams1
-                ).write(push);
-                pushBuf.flush(0L, WORLD_PUSH_SIZE);
-                // Upload any entity textures registered this frame into the bindless set before the trace.
-                RtEntityTextures.INSTANCE.uploadPending(active, atlasSampler(ctx));
-                // Build the entity BLAS, the TLAS that references it and the terrain BLAS, then the trace.
-                // Barriers separate each stage; the graphics-use timeline guards resource reuse.
-                if (!fe.blas().isEmpty()) {
-                    try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("entity.blasRecord")) {
-                        RtAccel.recordBlasBuilds(ctx, cmd, fe.blas());
-                    }
-                    RtContext.memoryBarrier2(cmd, stack,
-                            KHRSynchronization2.VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                            KHRSynchronization2.VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-                            KHRSynchronization2.VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                            KHRSynchronization2.VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
-                }
-                try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("frame.prepareTlas")) {
-                    frameTlas = RtAccel.prepareTlas(ctx, fe.baseInstances(), terrain.staticInstancesRevision(),
-                            fe.dynamicInstances(), tlasRing, !fe.blas().isEmpty(), graphicsUse, graphicsUseWaiter);
-                }
-                active.setTlas(frameTlas.accel, graphicsUse, graphicsUseWaiter);
-                currentTlasHandle = frameTlas.accel.handle;
-                try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("frame.recordTlas")) {
-                    RtAccel.recordTlasBuild(ctx, cmd, frameTlas);
-                }
 
-                // Push the BDA ring slot's address plus the small hot subset used directly by the shaders.
-                // Recorded alongside the TLAS build before the combined barrier below so GPU sky-LUT/presample
-                // compute work can overlap with TLAS construction instead of stalling behind ALL_COMMANDS.
-                ByteBuffer pushConstants = stack.malloc(WorldPushConstantsData.BYTE_SIZE);
-                new WorldPushConstantsData(pushBuf.deviceAddress, terrain.tableAddress(), fe.geomTableAddr(),
-                        RtMaterialRegistry.INSTANCE.tableAddress(),
-                        terrain.lightBufferAddress(), terrain.lightAliasBufferAddress(),
-                        terrain.lightLocalAliasBufferAddress(), terrain.lightGridCellBufferAddress(),
-                        terrain.lightGridSpanBufferAddress(), lightPoolAddress, continuationQueue.deviceAddress,
-                        (int) frameCounter).write(pushConstants);
-                if (lightPlan.active()) {
-                    try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("frame.lightPresample")) {
-                        lightPresampling.record(cmd, pushBuf.deviceAddress, terrain.lightBufferAddress(),
-                                terrain.lightAliasBufferAddress(), terrain.lightLocalAliasBufferAddress(),
-                                terrain.lightGridCellBufferAddress(), terrain.lightGridSpanBufferAddress(),
-                                (int) frameCounter, lightPlan.entryCount());
-                    }
-                }
-                try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("frame.skyLut")) {
-                    skyStaticBaked = skyLut.record(cmd, pushBuf.deviceAddress);
-                }
-                RtContext.memoryBarrier2(cmd, stack,
-                        KHRSynchronization2.VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
-                                | KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                        KHRSynchronization2.VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
-                                | KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR,
-                        KHRSynchronization2.VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
-                        KHRSynchronization2.VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
-                                | KHRSynchronization2.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT_KHR
-                                | KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_READ_BIT_KHR);
-
-                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "world primary trace");
-                     RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.tracePrimary")) {
-                    active.trace(cmd, renderW, renderH, pushConstants, 0);
-                }
-                RtContext.memoryBarrier2(cmd, stack,
-                        KHRSynchronization2.VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
-                        KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR,
-                        KHRSynchronization2.VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
-                        KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_READ_BIT_KHR);
-                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "world indirect trace");
-                     RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.traceIndirect")) {
-                    active.trace(cmd, renderW, renderH, pushConstants, 1);
-                }
-                if (rrReady) {
-                    VulkanCommandEncoder.memoryBarrier(cmd, stack); // NGX DLSS-RR external compute boundary
-                    try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "DLSS-RR evaluate");
-                         RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.dlssRr")) {
-                        rrDone = RtDlssRr.INSTANCE.evaluate(cmd.address(), output, gDepth, gMotion, gAlbedo,
-                                gSpecAlbedo, gNormal, gSpecMotion, rrOutput, renderW, renderH, displayW, displayH,
-                                -jitterX, -jitterY, frameViewRotation, frameProjection);
-                    }
-                    VulkanCommandEncoder.memoryBarrier(cmd, stack); // rrOutput visible to exposure/bloom/display
-                }
-
-                if (!rrDone) {
-                    RtContext.memoryBarrier2(cmd, stack,
-                            KHRSynchronization2.VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
-                            KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR,
-                            KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
-                            KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR);
-                    try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "fallback upscale");
-                         RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.upscale")) {
-                        blitUpscale(cmd, stack, output, rrOutput);
-                    }
-                    RtContext.memoryBarrier2(cmd, stack,
-                            KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
-                                    | KHRSynchronization2.VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
-                            KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR
-                                    | KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR,
-                            KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                            KHRSynchronization2.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT_KHR
-                                    | KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_READ_BIT_KHR);
-                }
-
-                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "exposure");
-                     RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.exposure")) {
-                    exposure.record(ctx, cmd, stack, rrOutput, gDepth, gAlbedo);
-                    exposure.recordStateReadback(cmd, stack);
-                }
-                // Manual exposure writes via vkCmdClearColorImage (CLEAR / ALL_TRANSFER), while auto
-                // exposure writes via compute storage; cover both before bloom/display read exposureImage.
-                RtContext.memoryBarrier2(cmd, stack,
-                        KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
-                                | KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
-                        KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR
-                                | KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                        KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                        KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_READ_BIT_KHR
-                                | KHRSynchronization2.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT_KHR);
-
-                RtLookPackage.Bloom bloom = LOOK.bloom();
-                float effectiveBloomStrength = (bloom.strength()
-                        * CausticaConfig.Rt.Visuals.BLOOM_SCALE.value()) / bloomLevels.length;
-                if (effectiveBloomStrength > 0.0f) {
-                    try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "bloom");
-                         RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.bloom")) {
-                        bloomPipeline.dispatch(cmd, bloomLevels,
-                                bloom.thresholdSceneLinear(), bloom.softKneeFraction(), bloom.radius());
-                    }
-                }
-
-                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "map RT to display");
-                     RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.displayMap")) {
-                    displayPipeline.dispatch(cmd, displayW, displayH, CausticaConfig.Rt.Hdr.enabled(),
-                            sdrToneLut.size, CausticaConfig.Rt.Tonemap.GAMMA.value(), loadedHdrLutNits,
-                            true, lookLut.size, effectiveBloomStrength,
-                            CausticaConfig.Rt.Visuals.CONTRAST.value(),
-                            CausticaConfig.Rt.Visuals.VIBRANCE.value(),
-                            CausticaConfig.Rt.Visuals.SHARPNESS.value());
-                }
-                hdrWrittenThisFrame = CausticaConfig.Rt.Hdr.enabled();
-
-                if (debugView != 0) {
-                    RtContext.memoryBarrier2(cmd, stack,
-                            KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
-                                    | KHRSynchronization2.VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
-                            KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR,
-                            KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                            KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_READ_BIT_KHR
-                                    | KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR);
-                    try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "debug present");
-                         RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.debugPresent")) {
-                        debugPresentPipeline.dispatch(cmd, displayW, displayH, debugView,
-                                CausticaConfig.Rt.Exposure.CENTER_WEIGHT_SIGMA.value(),
-                                CausticaConfig.Rt.Exposure.CENTER_WEIGHT_FLOOR.value());
-                    }
-                    hdrWrittenThisFrame = false;
-                }
-                // Synchronize both displayImage compute writes (RAW) and any earlier vanilla color/transfer
-                // writes to mainRenderTarget dstImage (WAW) before copying displayImage into dstImage.
-                RtContext.memoryBarrier2(cmd, stack,
-                        KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
-                                | KHRSynchronization2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
-                                | KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
-                        KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR
-                                | KHRSynchronization2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
-                                | KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                        KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
-                        KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR
-                                | KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
-
-                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "copy composite to main target");
-                     RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.copyOutput")) {
-                    VK10.vkCmdCopyImage(cmd, displayImage.image, VK10.VK_IMAGE_LAYOUT_GENERAL,
-                            dstImage, VK10.VK_IMAGE_LAYOUT_GENERAL, copyRegion(stack, displayW, displayH));
-                }
-                VulkanCommandEncoder.memoryBarrier(cmd, stack);
+                RtLightSamplePool.Plan lightPlan = writeWorldPush(ctx, pushBuf, terrain, plan, dynamicLights);
+                frameTlas = recordAcceleration(ctx, cmd, stack, active, terrain, frameEntities, graphicsUse, graphicsUseWaiter);
+                skyStaticBaked = recordWorldTrace(ctx, cmd, stack, active, terrain, frameEntities, pushBuf, lightPlan);
+                recordReconstruction(ctx, cmd, stack, plan);
+                recordExposure(ctx, cmd, stack);
+                if (plan.debug()) recordDebug(ctx, cmd, stack, plan);
+                else recordDisplay(ctx, cmd, plan);
+                copyToMain(ctx, cmd, stack, dstImage);
             }
             if (VK10.vkEndCommandBuffer(cmd) != VK10.VK_SUCCESS) {
                 throw new IllegalStateException("vkEndCommandBuffer(rt composite) failed");
             }
             encoder.execute(cmd); // deferred into the frame's submission — correct for per-frame work
             executed = true;
+            hdrWrittenThisFrame = plan.writeHdr();
             if (skyStaticBaked) {
                 skyLut.acceptStaticLutBake();
             }
@@ -1449,8 +1152,7 @@ public final class RtComposite {
             // every owner in this frame's manifest is protected through the final overlay consumer.
             RtEntities.INSTANCE.markGraphicsUse(frameEntities, graphicsUse);
             exposure.markStateReadbackUse(graphicsUse);
-            rtRenderedThisFrame = true;
-            exrSourceReady = true;
+            continuity.publish(Minecraft.getInstance().level, frameCounter, plan.debug());
         } finally {
             if (!executed) {
                 currentTlasHandle = 0L;
@@ -1468,6 +1170,319 @@ public final class RtComposite {
         }
     }
 
+    private RtLightSamplePool.Plan writeWorldPush(RtContext ctx, RtBuffer pushBuf, RtTerrain terrain,
+                                                  RtFramePlan plan, DynamicLight[] dynamicLights) {
+        ByteBuffer push = MemoryUtil.memByteBuffer(pushBuf.mapped, WORLD_PUSH_SIZE);
+        frameInvViewProj.set(frameProjection).mul(frameViewRotation).invert();
+        // flags: camera-in-water (so the path tracer starts in the water medium when the eye is
+        // submerged, fixing the air→water first-segment orientation) and animated water normals.
+        // Bit 1 remains unused to avoid conflicting with stale external readers.
+        int flags = plan.guideFlags();
+        var level = Minecraft.getInstance().level;
+        if (level != null) {
+            cameraBlockPos.set(Mth.floor(camX), Mth.floor(camY), Mth.floor(camZ));
+            // Height-aware, mirroring vanilla's own Camera.getFluidInCamera(): a plain block-granular
+            // test wrongly flags the eye submerged anywhere in a water column's top block, even well
+            // above its actual surface (shallow/flowing water, or standing with your head just over a
+            // source block).
+            FluidState fs = level.getFluidState(cameraBlockPos);
+            if (fs.is(FluidTags.WATER) && camY < cameraBlockPos.getY() + fs.getHeight(level, cameraBlockPos)) {
+                flags |= 0b01;
+            }
+        }
+        if (waterWaves()) {
+            flags |= 0b10000; // animated water wave normals
+        }
+        // Water parameters: camera-biome tint plus wrapped animation time. Per-water-body tint
+        // comes from the primitive; this is the fallback for a camera already inside the medium.
+        float wtr = 0.25f, wtg = 0.46f, wtb = 0.9f; // neutral ocean-ish default if no level/biome
+        if (level != null) {
+            int wc = BiomeColors.getAverageWaterColor(level, cameraBlockPos);
+            wtr = ((wc >> 16) & 0xFF) / 255f;
+            wtg = ((wc >> 8) & 0xFF) / 255f;
+            wtb = (wc & 0xFF) / 255f;
+        }
+        float waterWaveTime = waterClock.advance(System.nanoTime());
+        float priorWaterWaveTime = waterClock.previousPhase();
+        Float4 waterParams = linearAcesCgFromSrgb(wtr, wtg, wtb, waterWaveTime);
+        // Wave-domain anchor: the terrain rebase origin reduced mod 4096 (kept small for shader
+        // float precision). hitPos.xz (rebased) + anchor reconstructs a world-pinned coordinate, so the
+        // ripple pattern stays fixed in the world as the player moves and the rebase origin shifts.
+        Float4 waterAnchor = new Float4(terrain.blockX & WATER_ANCHOR_MASK,
+                terrain.blockZ & WATER_ANCHOR_MASK, priorWaterWaveTime, 0f);
+
+        // Block-breaking overlay: resolves each destroy-stage RenderType's texture into the
+        // SAME bindless entity-texture array (destroy_stage_N.png is a standalone Sampler0 texture,
+        // not a block-atlas sprite — see ModelBakery.BREAKING_LOCATIONS/DESTROY_TYPES), so any newly
+        // resolved slot rides along with the uploadPending() call right below.
+        BreakEntry[] breaking = breakingEntries(terrain);
+        int worldSeaLevel = level != null ? level.getSeaLevel() : 63;
+        float volumetricStrength = CausticaConfig.Rt.Visuals.VOLUMETRIC_FOG.value()
+                ? CausticaConfig.Rt.Visuals.VOLUMETRIC_INTENSITY.value() : 0.0f;
+        float msGgxStrength = CausticaConfig.Rt.Visuals.MULTISCATTER_GGX.value() ? 1.0f : 0.0f;
+        Float4 visualParams0 = new Float4(
+                volumetricStrength,
+                CausticaConfig.Rt.DynamicLights.MAX_DISTANCE.value(),
+                CausticaConfig.Rt.Visuals.CAUSTICS_INTENSITY.value(),
+                msGgxStrength);
+        Float4 visualParams1 = new Float4(
+                CausticaConfig.Rt.Visuals.HAZE_DENSITY.value(),
+                CausticaConfig.Rt.Visuals.HAZE_HEIGHT_FALLOFF.value(),
+                (float) (worldSeaLevel - terrain.blockY),
+                CausticaConfig.Rt.Visuals.UNDERWATER_SCATTER.value());
+        SkyPush sky = skyPush();
+        RtLightSamplePool.Plan lightPlan = RtLightSamplePool.plan(CausticaConfig.Rt.Lights.PRESAMPLING.value(),
+                terrain.lightCount(), CausticaConfig.Rt.Lights.RIS_CANDIDATES.value(),
+                terrain.lightGridDimX(), terrain.lightGridDimY(), terrain.lightGridDimZ(),
+                camX - terrain.blockX, camY - terrain.blockY, camZ - terrain.blockZ,
+                terrain.lightGridOriginX(), terrain.lightGridOriginY(), terrain.lightGridOriginZ(), 16.0);
+        if (lightPlan.active() && lightPresampling == null) lightPresampling = RtLightPresampling.create(ctx);
+        new WorldPushData(
+                frameInvViewProj,
+                new Float3((float) (camX - terrain.blockX), (float) (camY - terrain.blockY),
+                        (float) (camZ - terrain.blockZ)),
+                (int) frameCounter,
+                mvPushMatrix,
+                new Float3(mvCamDeltaX, mvCamDeltaY, mvCamDeltaZ),
+                spp(),
+                new Float2(frameJitterX, frameJitterY),
+                flags,
+                maxBounces(),
+                sky.celestial(),
+                sky.look0(),
+                sky.look1(),
+                sky.look2(),
+                sky.look3(),
+                sky.sunUv(),
+                sky.moonUv(),
+                waterParams,
+                waterAnchor,
+                mvCurProjView,
+                breaking.length,
+                breaking,
+                // RIS emitter NEE: candidate count (0 = emitter NEE off; the shader also requires
+                // lightCount > 0, so an empty buffer leaves only direct-hit emission). The 64-bit
+                // light buffer device addresses themselves live in the inline push-constant block.
+                new Float4(terrain.lightRebaseOffsetX(), terrain.lightRebaseOffsetY(),
+                        terrain.lightRebaseOffsetZ(), terrain.lightInvGlobalPowerSum()),
+                new Float4(terrain.lightGridOriginX(), terrain.lightGridOriginY(), terrain.lightGridOriginZ(), 16f),
+                new Int4(terrain.lightGridDimX(), terrain.lightGridDimY(), terrain.lightGridDimZ(), 0),
+                new Int4(lightPlan.originX(), lightPlan.originY(), lightPlan.originZ(),
+                        lightPlan.active() ? RtLightSamplePool.GLOBAL_SAMPLES : 0),
+                new Int4(lightPlan.dimX(), lightPlan.dimY(), lightPlan.dimZ(), RtLightSamplePool.LOCAL_SAMPLES),
+                terrain.lightCount(),
+                CausticaConfig.Rt.Lights.RIS_CANDIDATES.value(),
+                CausticaConfig.Rt.Lights.indirectRisCandidates(),
+                // Must be the SAME value the exposure resolve divides out this frame (it reads it
+                // from the same RtExposure accessor), or the two stop cancelling.
+                exposure.preExposure(),
+                dynamicLights.length,
+                dynamicLights,
+                visualParams0,
+                visualParams1
+        ).write(push);
+        pushBuf.flush(0L, WORLD_PUSH_SIZE);
+        return lightPlan;
+    }
+
+    private RtAccel.PreparedTlas recordAcceleration(RtContext ctx, VkCommandBuffer cmd, MemoryStack stack,
+                                                    RtPipeline active, RtTerrain terrain, RtEntities.FrameEntities fe,
+                                                    RtGpuExecutor.GraphicsUse graphicsUse,
+                                                    RtGpuExecutor.GraphicsUseWaiter graphicsUseWaiter) {
+        RtAccel.PreparedTlas frameTlas;
+        // Upload any entity textures registered this frame into the bindless set before the trace.
+        RtEntityTextures.INSTANCE.uploadPending(active, atlasSampler(ctx));
+        // Build the entity BLAS, the TLAS that references it and the terrain BLAS, then the trace.
+        // Barriers separate each stage; the graphics-use timeline guards resource reuse.
+        if (!fe.blas().isEmpty()) {
+            try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("entity.blasRecord")) {
+                RtAccel.recordBlasBuilds(ctx, cmd, fe.blas());
+            }
+            RtContext.memoryBarrier2(cmd, stack,
+                    KHRSynchronization2.VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                    KHRSynchronization2.VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                    KHRSynchronization2.VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                    KHRSynchronization2.VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+        }
+        try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("frame.prepareTlas")) {
+            frameTlas = RtAccel.prepareTlas(ctx, fe.baseInstances(), terrain.staticInstancesRevision(),
+                    fe.dynamicInstances(), tlasRing, !fe.blas().isEmpty(), graphicsUse, graphicsUseWaiter);
+        }
+        active.setTlas(frameTlas.accel, graphicsUse, graphicsUseWaiter);
+        currentTlasHandle = frameTlas.accel.handle;
+        try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("frame.recordTlas")) {
+            RtAccel.recordTlasBuild(ctx, cmd, frameTlas);
+        }
+        return frameTlas;
+    }
+
+    private boolean recordWorldTrace(RtContext ctx, VkCommandBuffer cmd, MemoryStack stack, RtPipeline active,
+                                     RtTerrain terrain, RtEntities.FrameEntities fe, RtBuffer pushBuf,
+                                     RtLightSamplePool.Plan lightPlan) {
+        boolean skyStaticBaked;
+        long lightPoolAddress = lightPlan.active() ? lightPresampling.address() : 0L;
+        // Push the BDA ring slot's address plus the small hot subset used directly by the shaders.
+        // Recorded alongside the TLAS build before the combined barrier below so GPU sky-LUT/presample
+        // compute work can overlap with TLAS construction instead of stalling behind ALL_COMMANDS.
+        ByteBuffer pushConstants = stack.malloc(WorldPushConstantsData.BYTE_SIZE);
+        new WorldPushConstantsData(pushBuf.deviceAddress, terrain.tableAddress(), fe.geomTableAddr(),
+                RtMaterialRegistry.INSTANCE.tableAddress(),
+                terrain.lightBufferAddress(), terrain.lightAliasBufferAddress(),
+                terrain.lightLocalAliasBufferAddress(), terrain.lightGridCellBufferAddress(),
+                terrain.lightGridSpanBufferAddress(), lightPoolAddress, continuationQueue.deviceAddress,
+                (int) frameCounter).write(pushConstants);
+        if (lightPlan.active()) {
+            try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("frame.lightPresample")) {
+                lightPresampling.record(cmd, pushBuf.deviceAddress, terrain.lightBufferAddress(),
+                        terrain.lightAliasBufferAddress(), terrain.lightLocalAliasBufferAddress(),
+                        terrain.lightGridCellBufferAddress(), terrain.lightGridSpanBufferAddress(),
+                        (int) frameCounter, lightPlan.entryCount());
+            }
+        }
+        try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("frame.skyLut")) {
+            skyStaticBaked = skyLut.record(cmd, pushBuf.deviceAddress);
+        }
+        RtContext.memoryBarrier2(cmd, stack,
+                KHRSynchronization2.VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+                        | KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                KHRSynchronization2.VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
+                        | KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR,
+                KHRSynchronization2.VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+                KHRSynchronization2.VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
+                        | KHRSynchronization2.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT_KHR
+                        | KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_READ_BIT_KHR);
+
+        try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "world primary trace");
+             RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.tracePrimary")) {
+            active.trace(cmd, renderW, renderH, pushConstants, 0);
+        }
+        RtContext.memoryBarrier2(cmd, stack,
+                KHRSynchronization2.VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+                KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR,
+                KHRSynchronization2.VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+                KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_READ_BIT_KHR);
+        try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "world indirect trace");
+             RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.traceIndirect")) {
+            active.trace(cmd, renderW, renderH, pushConstants, 1);
+        }
+        return skyStaticBaked;
+    }
+
+    private void recordReconstruction(RtContext ctx, VkCommandBuffer cmd, MemoryStack stack, RtFramePlan plan) {
+        boolean rrDone = false;
+        if (plan.reconstruct()) {
+            VulkanCommandEncoder.memoryBarrier(cmd, stack); // NGX DLSS-RR external compute boundary
+            try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "DLSS-RR evaluate");
+                 RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.dlssRr")) {
+                rrDone = RtDlssRr.INSTANCE.evaluate(cmd.address(), output, gDepth, gMotion, gAlbedo,
+                        gSpecAlbedo, gNormal, gSpecMotion, rrOutput, renderW, renderH, displayW, displayH,
+                        -frameJitterX, -frameJitterY, frameViewRotation, frameProjection);
+            }
+            VulkanCommandEncoder.memoryBarrier(cmd, stack); // rrOutput visible to exposure/bloom/display
+        }
+
+        if (!rrDone) {
+            RtContext.memoryBarrier2(cmd, stack,
+                    KHRSynchronization2.VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+                    KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR,
+                    KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                    KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR);
+            try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "fallback upscale");
+                 RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.upscale")) {
+                blitUpscale(cmd, stack, output, rrOutput);
+            }
+            RtContext.memoryBarrier2(cmd, stack,
+                    KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
+                            | KHRSynchronization2.VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+                    KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR
+                            | KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR,
+                    KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                    KHRSynchronization2.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT_KHR
+                            | KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_READ_BIT_KHR);
+        }
+    }
+
+    private void recordExposure(RtContext ctx, VkCommandBuffer cmd, MemoryStack stack) {
+        try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "exposure");
+             RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.exposure")) {
+            exposure.record(ctx, cmd, stack, rrOutput, gDepth, gAlbedo);
+            exposure.recordStateReadback(cmd, stack);
+        }
+        // Manual exposure writes via vkCmdClearColorImage (CLEAR / ALL_TRANSFER), while auto
+        // exposure writes via compute storage; cover both before bloom/display read exposureImage.
+        RtContext.memoryBarrier2(cmd, stack,
+                KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                        | KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR
+                        | KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_READ_BIT_KHR
+                        | KHRSynchronization2.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT_KHR);
+    }
+
+    private void recordDisplay(RtContext ctx, VkCommandBuffer cmd, RtFramePlan plan) {
+        RtLookPackage.Bloom bloom = LOOK.bloom();
+        if (plan.bloomStrength() > 0.0f) {
+            try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "bloom");
+                 RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.bloom")) {
+                bloomPipeline.dispatch(cmd, bloomLevels,
+                        bloom.thresholdSceneLinear(), bloom.softKneeFraction(), bloom.radius());
+            }
+        }
+
+        try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "map RT to display");
+             RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.displayMap")) {
+            displayPipeline.dispatch(cmd, displayW, displayH, plan.writeHdr(),
+                    sdrToneLut.size, CausticaConfig.Rt.Tonemap.GAMMA.value(), loadedHdrLutNits,
+                    true, lookLut.size, plan.bloomStrength(),
+                    CausticaConfig.Rt.Visuals.CONTRAST.value(),
+                    CausticaConfig.Rt.Visuals.VIBRANCE.value(),
+                    CausticaConfig.Rt.Visuals.SHARPNESS.value());
+        }
+    }
+
+    // A debug dispatch completely replaces displayImage. Never run bloom or ACES ahead of it;
+    // keep real RR, exposure and guide production so toggling debug doesn't reset their history.
+    private void recordDebug(RtContext ctx, VkCommandBuffer cmd, MemoryStack stack, RtFramePlan plan) {
+        RtContext.memoryBarrier2(cmd, stack,
+                KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                        | KHRSynchronization2.VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+                KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR,
+                KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_READ_BIT_KHR
+                        | KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR);
+        try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "debug present");
+             RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.debugPresent")) {
+            debugPresentPipeline.dispatch(cmd, displayW, displayH, plan.debugView(),
+                    CausticaConfig.Rt.Exposure.CENTER_WEIGHT_SIGMA.value(),
+                    CausticaConfig.Rt.Exposure.CENTER_WEIGHT_FLOOR.value());
+        }
+    }
+
+    private void copyToMain(RtContext ctx, VkCommandBuffer cmd, MemoryStack stack, long dstImage) {
+        // Synchronize both displayImage compute writes (RAW) and any earlier vanilla color/transfer
+        // writes to mainRenderTarget dstImage (WAW) before copying displayImage into dstImage.
+        RtContext.memoryBarrier2(cmd, stack,
+                KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                        | KHRSynchronization2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
+                        | KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR
+                        | KHRSynchronization2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
+                        | KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR
+                        | KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+
+        try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "copy composite to main target");
+             RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.copyOutput")) {
+            VK10.vkCmdCopyImage(cmd, displayImage.image, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    dstImage, VK10.VK_IMAGE_LAYOUT_GENERAL, copyRegion(stack, displayW, displayH));
+        }
+        VulkanCommandEncoder.memoryBarrier(cmd, stack);
+    }
+
+    private static final BreakEntry[] NO_BREAKING = new BreakEntry[0];
+
     /**
      * Block-breaking overlay: mirrors vanilla's {@code ClientLevel.destructionProgress()} (populated
      * by network packets, independent of the cancelled {@code LevelRenderer.render()}) into the push's
@@ -1478,28 +1493,28 @@ public final class RtComposite {
      * so it rides the same bindless entity-texture array as entity textures ({@link RtEntityTextures}).
      */
     private BreakEntry[] breakingEntries(RtTerrain terrain) {
+        var level = Minecraft.getInstance().level;
+        if (level == null || level.destructionProgress().isEmpty()) return NO_BREAKING;
         BreakEntry[] result = new BreakEntry[WorldPushData.BREAKING_CAPACITY];
         int count = 0;
-        var level = Minecraft.getInstance().level;
-        if (level != null) {
-            for (var entry : level.destructionProgress().long2ObjectEntrySet()) {
-                if (count >= result.length) {
-                    break;
-                }
-                var progresses = entry.getValue();
-                if (progresses == null || progresses.isEmpty()) {
-                    continue;
-                }
-                int stage = Mth.clamp(progresses.last().getProgress(), 0, 9);
-                BlockPos pos = BlockPos.of(entry.getLongKey());
-                int slot = RtEntityTextures.INSTANCE.slotFor(ModelBakery.DESTROY_TYPES.get(stage));
-                result[count++] = new BreakEntry(new Int4(
-                        pos.getX() - terrain.blockX,
-                        pos.getY() - terrain.blockY,
-                        pos.getZ() - terrain.blockZ,
-                        slot));
+        for (var entry : level.destructionProgress().long2ObjectEntrySet()) {
+            if (count >= result.length) {
+                break;
             }
+            var progresses = entry.getValue();
+            if (progresses == null || progresses.isEmpty()) {
+                continue;
+            }
+            int stage = Mth.clamp(progresses.last().getProgress(), 0, 9);
+            BlockPos pos = BlockPos.of(entry.getLongKey());
+            int slot = RtEntityTextures.INSTANCE.slotFor(ModelBakery.DESTROY_TYPES.get(stage));
+            result[count++] = new BreakEntry(new Int4(
+                    pos.getX() - terrain.blockX,
+                    pos.getY() - terrain.blockY,
+                    pos.getZ() - terrain.blockZ,
+                    slot));
         }
+        if (count == 0) return NO_BREAKING;
         return count == result.length ? result : java.util.Arrays.copyOf(result, count);
     }
 
@@ -1744,8 +1759,8 @@ public final class RtComposite {
             atlasSampler = 0L;
         }
         frameCaptured = false;
-        rtRenderedThisFrame = false;
-        exrSourceReady = false;
+        continuity.invalidate();
+        waterClock.reset();
         hdrWrittenThisFrame = false;
         pendingGraphicsUse = null;
         currentTlasHandle = 0L;
@@ -1858,7 +1873,7 @@ public final class RtComposite {
                         && fgHdrUiImage.width == src.width && fgHdrUiImage.height == src.height) {
                     // Resolve against the original world, rather than the background of only the last layer.
                     hdrCompositePipeline.setImages(1, src.view, fgHdrHudlessImage.view, fgHdrUiImage.view,
-                            RtGuiBlend.coverageView(), RtPqPresenter.sampler());
+                            RtGuiBlend.coverageView(), RtPqPresenter.sampler(), RtGuiBlend.coverageGeneration());
                     VulkanCommandEncoder.memoryBarrier(cmd, stack);
                     hdrCompositePipeline.dispatch(cmd, 1, src.width, src.height, CausticaConfig.Rt.Hdr.uiNits(), 5);
                     VulkanCommandEncoder.memoryBarrier(cmd, stack);
@@ -1900,6 +1915,7 @@ public final class RtComposite {
         if (fgHdrUiImage == null || fgHdrUiImage.width != width || fgHdrUiImage.height != height) {
             if (fgHdrUiImage != null) {
                 ctx.waitIdle();
+                hdrCompositePipeline.invalidateOutputBindings();
                 fgHdrUiImage.destroy();
                 fgHdrUiImage = null;
             }
@@ -1911,7 +1927,7 @@ public final class RtComposite {
         int slot = singlePass ? 2 : 0;
         int encodedMode = singlePass ? (mode.id() | RtHdrCompositePipeline.SINGLE_PASS_FLAG) : mode.id();
         hdrCompositePipeline.setImages(slot, hdrDisplayImage.view, overlayView, fgHdrUiImage.view,
-                overlayView, RtPqPresenter.sampler());
+                overlayView, RtPqPresenter.sampler(), RtUiOverlay.overlayGeneration());
         VulkanCommandEncoder.memoryBarrier(cmd, stack);
         hdrCompositePipeline.dispatch(cmd, slot, hdrDisplayImage.width, hdrDisplayImage.height,
                 CausticaConfig.Rt.Hdr.uiNits(), encodedMode);
@@ -1936,8 +1952,12 @@ public final class RtComposite {
                 dst.image, VK10.VK_IMAGE_LAYOUT_GENERAL, region, VK10.VK_FILTER_LINEAR);
     }
 
+    boolean canGenerateFrame() {
+        return !failed && continuity.canGenerate(Minecraft.getInstance().level, frameCounter);
+    }
+
     boolean needsFgUi() {
-        return rtRenderedThisFrame && RtFramePresenter.INSTANCE.isActive();
+        return RtFramePresenter.INSTANCE.isActive();
     }
 
     /** Preserve the SDR world before any ordinary or destination-dependent UI layer is composited. */
@@ -1958,6 +1978,7 @@ public final class RtComposite {
         if (fgHdrHudlessImage == null || fgHdrHudlessImage.width != src.width || fgHdrHudlessImage.height != src.height) {
             if (fgHdrHudlessImage != null) {
                 ctx.waitIdle();
+                if (hdrCompositePipeline != null) hdrCompositePipeline.invalidateOutputBindings();
                 fgHdrHudlessImage.destroy();
                 fgHdrHudlessImage = null;
             }
@@ -2000,8 +2021,8 @@ public final class RtComposite {
      */
     public RtImage fgInterpolate(VulkanCommandEncoder enc, long backbufferView, long backbufferImage,
             int swapW, int swapH, int index, int count, boolean hdrBackbuffer) {
-        if (failed || !rtRenderedThisFrame || gDepth == null || gMotion == null || !frameCaptured) {
-            fgReset = true;
+        if (!canGenerateFrame() || gDepth == null || gMotion == null || !frameCaptured) {
+            continuity.resetGeneration();
             return null;
         }
         RtContext ctx = RtContext.currentOrNull();
@@ -2069,18 +2090,16 @@ public final class RtComposite {
                 out.view, out.image, fmt,
                 swapW, swapH, renderW, renderH, count, index, fgJitterX, fgJitterY, fgMvScaleX, fgMvScaleY,
                 true /* depthInverted (reversed-Z) */, hdrBackbuffer /* colorBuffersHDR */,
-                true /* cameraMotionIncluded (in mvecs) */, fgReset,
+                true /* cameraMotionIncluded (in mvecs) */, continuity.resetNeeded(),
                 frameProjection, fgClipToView, fgClipToPrev, fgPrevToClip);
         if (VK10.vkEndCommandBuffer(cmd) != VK10.VK_SUCCESS) {
             throw new IllegalStateException("vkEndCommandBuffer(fg interpolate) failed");
-        }
-        if (index >= count) {
-            fgReset = false;
         }
         if (!ok) {
             throw new IllegalStateException("ngxshim_evaluate_dlssg failed (RtDlssFg.evaluate returned false)");
         }
         enc.execute(cmd);
+        if (index >= count) continuity.generatedBatch();
         return out;
     }
 
@@ -2090,7 +2109,7 @@ public final class RtComposite {
         }
         // Create the feature in its own submit + wait (not folded into MC's frame submit).
         ctx.submitSync(c -> RtDlssFg.INSTANCE.ensureFeature(c.address(), w, h, rw, rh, fmt));
-        fgReset = true; // fresh feature has no temporal history
+        continuity.resetGeneration(); // fresh feature has no temporal history
         return RtDlssFg.INSTANCE.featureReadyFor(w, h, rw, rh, fmt);
     }
 

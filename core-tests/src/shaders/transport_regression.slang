@@ -6,6 +6,7 @@ import medium;
 import segment;
 import math;
 import lighting;
+import water;
 
 uint cachedRoundTrip(uint flags, float hitT, float ior, float transmission) {
     Payload hit = {};
@@ -174,4 +175,76 @@ export __extern_cpp uint testSmoothTransmissionStaticEmitterMis() {
     float wNee = powerHeuristic(staticEmitterMisPdf(fullDist * fullDist, 1.0), bsdfPdf);
     float wBsdf = powerHeuristic(bsdfPdf, staticEmitterMisPdf(fullDist * fullDist, 1.0));
     return abs(wNee + wBsdf - 1.0) > 1.0e-6 ? 1u : 0u;
+}
+
+export __extern_cpp uint testWaterWavePeriod() {
+    for (int i = 0; i < 16; ++i) {
+        float2 point = float2(-31.375 + float(i) * 23.125, 112.25 - float(i) * 13.375);
+        WaterDomain p = waterDomainAt(point, float2(0.0));
+        float t = 15.125 * float(i);
+        float lod = float(i % 3) * 0.115;
+        float2 g, dt, wrapped, wrappedDt;
+        waterWaveSpectrum<1>(p, t, lod, g, dt);
+        if (!(length(g) < 0.5 && length(dt) < 8.0)) return 1u;
+        waterWaveSpectrum<1>(waterDomainAt(point + float2(4096.0, 0.0), float2(0.0)), t, lod, wrapped, wrappedDt);
+        if (length(wrapped - g) > 1.0e-5 || length(wrappedDt - dt) > 1.0e-4) return 2u;
+        waterWaveSpectrum<1>(waterDomainAt(point - float2(0.0, 4096.0), float2(0.0)), t, lod, wrapped, wrappedDt);
+        if (length(wrapped - g) > 1.0e-5 || length(wrappedDt - dt) > 1.0e-4) return 4u;
+        waterWaveSpectrum<1>(p, t + 3600.0, lod, wrapped, wrappedDt);
+        if (length(wrapped - g) > 1.0e-5 || length(wrappedDt - dt) > 1.0e-4) return 8u;
+    }
+    return 0u;
+}
+
+export __extern_cpp uint testWaterWaveTemporal() {
+    const float h = 1.0 / 512.0;
+    for (int i = 0; i < 8; ++i) {
+        WaterDomain p = waterDomainAt(float2(0.125 * float(i), -2.25), float2(0.0));
+        float t = 0.125 * float(i);
+        float2 current, previous;
+        waterWaveGradTemporal(p, t, t - h, 0.0, current, previous);
+        float2 reference = (waterWaveGrad(p, t + h) - waterWaveGrad(p, t - h)) / (2.0 * h);
+        if (length(current - waterWaveGrad(p, t)) > 1.0e-5) return 1u;
+        if (!(length((current - previous) / h - reference) < 0.0025)) return 2u;
+        if (i == 0 && length(reference) < 0.001) return 4u;
+    }
+    return 0u;
+}
+
+export __extern_cpp uint testWaterFractionalRebase() {
+    // A terrain rebase by one block changes the ray hit and wrapped anchor
+    // simultaneously. Fractional hits must not be rounded at the 4096-block scale.
+    for (int i = 0; i < 128; ++i) {
+        float2 hit = float2(0.6477 + float(i) * 0.12345, -3.724514 + float(i) * 0.06119);
+        float t = 194.739 + float(i) * 0.015;
+        WaterDomain a = waterDomainAt(hit, float2(0.0, 0.0));
+        WaterDomain b = waterDomainAt(hit + float2(1.0, 1.0), float2(4095.0, 4095.0));
+        float2 g, dt, other, otherDt;
+        waterWaveSpectrum<1>(a, t, 0.0, g, dt);
+        waterWaveSpectrum<1>(b, t, 0.0, other, otherDt);
+        if (!(length(g - other) < 1.0e-5 && length(dt - otherDt) < 1.0e-4)) return 1u;
+    }
+    return 0u;
+}
+
+export __extern_cpp uint testWaterPreviousNormal() {
+    const float times[4] = { 0.25, 0.10, 1.0 / 30.0, 0.0 };
+    const float2 hits[4] = { float2(0.0, 1.75), float2(2.625, 1.8125),
+                             float2(6.5, 0.4375), float2(-1.4321, 0.389) };
+    for (int i = 0; i < 4; ++i) {
+        WaterDomain domain = waterDomainAt(hits[i], float2(0.0));
+        float previousT = 12.125 - times[i];
+        float2 current, previous;
+        waterWaveGradTemporal(domain, 12.125, previousT, 0.0, current, previous);
+        if (!(length(current - waterWaveGrad(domain, 12.125)) < 1.0e-6)) return 1u;
+        if (!(length(previous - waterWaveGrad(domain, previousT)) < 1.0e-6)) return 2u;
+    }
+    WaterDomain point = waterDomainAt(float2(8.625, 3.1875), float2(0.0));
+    float2 now, prior;
+    waterWaveGradTemporal(point, 0.006, -0.010, 0.0, now, prior);
+    // The short-interval approximation must track, not zero out, cross-wrap movement.
+    if (!(length(prior - now) > 0.005 && length(prior - waterWaveGrad(point, 3599.99)) < 0.002)) return 4u;
+    waterWaveGradTemporal(point, 0.006, -0.094, 0.0, now, prior);
+    if (!(length(prior - waterWaveGrad(point, -0.094)) < 1.0e-6)) return 8u;
+    return 0u;
 }

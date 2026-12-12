@@ -43,7 +43,9 @@ void main(uint3 dispatchId : SV_DispatchThreadID, uint groupIndex : SV_GroupInde
             float sigma = max(pc.centerWeightSigma, 0.01);
             float gaussian = exp(-0.5 * dot(centered, centered) / (sigma * sigma));
             float weight = lerp(clamp(pc.centerWeightFloor, 0.0, 1.0), 1.0, gaussian);
-            uint fixedWeight = uint(round(weight * 256.0));
+            // Resolve uses ratios, so a single per-frame scale cancels out. Never move
+            // the sampling lattice just to fit the worst-case population in one uint.
+            uint fixedWeight = uint(round(saturate(weight) * float(pc.fullWeight)));
 
             uint depthW, depthH;
             depthImage.GetDimensions(depthW, depthH);

@@ -16,6 +16,10 @@ import sys
 
 
 TESTS = {
+    "testWaterFractionalRebase": "fractional ray hits survive simultaneous world and anchor rebases",
+    "testWaterPreviousNormal": "water previous normals agree with phase oracles across hitches and wrap",
+    "testWaterWavePeriod": "water gradient and derivative repeat across block rebases and clock wrap",
+    "testWaterWaveTemporal": "water reprojection derivative agrees with independent temporal samples",
     "testCachedPrimaryRoundTrip": "cached payload fields, active flags, exact direction and sky radiance",
     "testCachedFrostedTransmission": "authored frosted-dielectric transmission after cache round trip",
     "testTerminalCelestialMis": "terminal celestial energy and continuing MIS complement",
@@ -27,7 +31,8 @@ TESTS = {
 }
 
 
-def run_probe(source: Path, includes: list[Path], tests: dict[str, str]) -> int:
+def run_probe(source: Path, includes: list[Path], tests: dict[str, str], *,
+              float_inputs: dict[str, tuple[float, ...]] | None = None) -> int:
     """Compile a shader probe and run its exported uint tests (zero means success)."""
     parser = argparse.ArgumentParser(description=run_probe.__doc__)
     parser.add_argument("--slangc", default=os.environ.get("CAUSTICA_SLANGC", "slangc"))
@@ -102,7 +107,9 @@ def run_probe(source: Path, includes: list[Path], tests: dict[str, str]) -> int:
             address = find_symbol(library, name.encode("ascii"))
             if not address:
                 raise RuntimeError(f"Missing shader test export: {name}")
-            result = ctypes.CFUNCTYPE(ctypes.c_uint32)(address)()
+            values = (float_inputs or {}).get(name, ())
+            signature = ctypes.CFUNCTYPE(ctypes.c_uint32, *([ctypes.c_float] * len(values)))
+            result = signature(address)(*values)
             print(f"{'FAIL' if result else 'PASS'} {description}" + (f" (mask {result})" if result else ""))
             failed |= result != 0
         return 1 if failed else 0

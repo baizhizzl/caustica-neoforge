@@ -579,6 +579,10 @@ public final class RtGpuExecutor {
         private GraphicsUse(long value) {
             this.value = value;
         }
+
+        public long value() {
+            return value;
+        }
     }
 
     /** Mutable last-use owner embedded in reusable or asynchronously retired GPU resource slots. */
@@ -600,6 +604,12 @@ public final class RtGpuExecutor {
 
         private GraphicsUseWaiter(long completedValue) {
             this.completedValue = completedValue;
+        }
+
+        /** The shared completion snapshot, including any waits already performed in this frame. */
+        public long completedValue() {
+            assertRenderThread();
+            return completedValue;
         }
 
         /** Return true only when this call had to issue a host wait. */

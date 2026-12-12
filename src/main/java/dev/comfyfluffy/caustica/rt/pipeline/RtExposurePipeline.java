@@ -156,6 +156,11 @@ final class RtExposurePipeline {
         }
     }
 
+    /** Called after device idle on resize, before any view can be recycled. */
+    void invalidateOutputBindings() {
+        boundColorView = 0L;
+    }
+
     void setResources(long colorView, long depthView, long albedoView,
                       RtBuffer histogram, long exposureView, RtBuffer state) {
         if (boundColorView != colorView || boundDepthView != depthView || boundAlbedoView != albedoView
@@ -216,13 +221,13 @@ final class RtExposurePipeline {
             VK10.vkCmdBindDescriptorSets(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, histPipelineLayout, 0,
                     stack.longs(histDescriptorSet), null);
             ByteBuffer push = stack.malloc(ExposureHistPushData.BYTE_SIZE);
-            new ExposureHistPushData(config.stride(), config.centerWeightSigma(), config.centerWeightFloor())
+            RtHistogramSampling sampling = RtHistogramSampling.plan(width, height, config.stride());
+            new ExposureHistPushData(sampling.stride(), config.centerWeightSigma(), config.centerWeightFloor(),
+                    sampling.fullWeight())
                     .write(push);
             VK10.vkCmdPushConstants(cmd, histPipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push);
-            int stride = config.stride();
-            int sampleWidth = (width + stride - 1) / stride;
-            int sampleHeight = (height + stride - 1) / stride;
-            VK10.vkCmdDispatch(cmd, (sampleWidth + 15) / 16, (sampleHeight + 15) / 16, 1);
+            VK10.vkCmdDispatch(cmd, Math.ceilDiv(sampling.sampleWidth(), 16),
+                    Math.ceilDiv(sampling.sampleHeight(), 16), 1);
         }
     }
 

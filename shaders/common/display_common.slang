@@ -11,6 +11,7 @@ public struct ExposureHistPush {
     public uint stride;
     public float centerWeightSigma;
     public float centerWeightFloor;
+    public uint fullWeight; // fixed-point units for a sample of weight 1; one scale for every population
 };
 
 public struct ExposureResolvePush {

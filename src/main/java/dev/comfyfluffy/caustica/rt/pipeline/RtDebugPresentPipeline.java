@@ -33,10 +33,10 @@ import static dev.comfyfluffy.caustica.rt.RtContext.check;
 import static dev.comfyfluffy.caustica.rt.pipeline.RtBindings.*;
 
 /**
- * Computes and presents {@code debugView} content as a downstream inspection pass after
+ * Computes and presents {@code debugView} content as a downstream inspection pass instead of
  * {@link RtDisplayPipeline}, separate from the primary raygen. It nearest-samples the real
  * render-resolution guide buffers while RR remains enabled, keeping debug-only register pressure out
- * of the primary raygen. Diagnostic output is written after exposure and ACES, so literal colors remain literal
+ * of the primary raygen. Diagnostic output is written after exposure, bypassing ACES, so literal colors remain literal
  * without perturbing the exposure controller's history.
  */
 public final class RtDebugPresentPipeline {
@@ -140,6 +140,11 @@ public final class RtDebugPresentPipeline {
         } finally {
             if (module != 0L) VK10.vkDestroyShaderModule(vk, module, null);
         }
+    }
+
+    /** Called after device idle on resize, before any view can be recycled. */
+    public void invalidateOutputBindings() {
+        boundOutputView = 0L;
     }
 
     public void setImages(long outputImageView, long normalView, long albedoView, long depthView,

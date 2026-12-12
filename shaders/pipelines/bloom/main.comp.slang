@@ -17,6 +17,7 @@
 // real lens produces instead of a plateau with an edge. The Karis average on the first downsample
 // (below) keeps a single blown-out pixel from dominating that skirt.
 import display_common;
+import display_detail;
 import bindings;
 
 [[vk::push_constant]] BloomPush pc;
@@ -112,7 +113,19 @@ float3 downsample(float2 uv, float2 srcTexel, bool karis, float exposure) {
 
 // 3x3 tent upsample, radius in SOURCE texels. Radius 1 is the standard filter; larger values widen every
 // level of the skirt at once, which is the only knob the pyramid needs (the level count sets its reach).
-float3 upsample(float2 uv, float2 srcTexel, float radius) {
+float3 upsample(float2 uv, float2 srcSize, float2 srcTexel, float radius) {
+    // The packaged look uses a one-texel radius. The sampler is bilinear and
+    // clamps at the edge: factor the separable tent into four samples, not nine.
+    // This is a uniform branch per dispatch. Custom radii keep the general path.
+    if (radius == 1.0) {
+        float2 left, right, weight;
+        pairedTent(uv * srcSize - 0.5, left, right, weight);
+        float2 a = (left + 0.5) * srcTexel;
+        float2 b = (right + 0.5) * srcTexel;
+        float3 top = lerp(tap(a, float2(0.0)), tap(float2(b.x, a.y), float2(0.0)), weight.x);
+        float3 bottom = lerp(tap(float2(a.x, b.y), float2(0.0)), tap(b, float2(0.0)), weight.x);
+        return lerp(top, bottom, weight.y);
+    }
     float2 o = srcTexel * radius;
     float3 sum = tap(uv, float2(-o.x,  o.y)) + tap(uv, float2(0.0,  o.y)) * 2.0 + tap(uv, float2(o.x,  o.y));
     sum += tap(uv, float2(-o.x, 0.0)) * 2.0 + tap(uv, float2(0.0, 0.0)) * 4.0 + tap(uv, float2(o.x, 0.0)) * 2.0;
@@ -147,7 +160,7 @@ void main(uint3 dispatchId : SV_DispatchThreadID) {
         // In-place accumulate: this level already holds its own downsampled band, and the coarser level
         // tented up onto it adds the next-wider band. Summing on the way down the pyramid is what turns
         // the per-level bands into one continuous falloff.
-        float3 coarse = upsample(uv, srcTexel, max(pc.radius, 0.0));
+        float3 coarse = upsample(uv, float2(srcWidth, srcHeight), srcTexel, max(pc.radius, 0.0));
         dstImage[pixel] = float4(dstImage[pixel].rgb + coarse, 1.0);
     }
 }

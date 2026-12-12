@@ -32,6 +32,8 @@ public final class RtExposure {
     private ReadbackSlot[] stateReadbacks;
     private int stateReadbackIndex = -1;
     private ReadbackSlot pendingStateReadback;
+    private Mode frameMode;
+    private float frameManualEv;
     private ExposureStateData completedState;
     private RtExposurePipeline pipeline;
     private boolean logged;
@@ -46,15 +48,19 @@ public final class RtExposure {
 
     private static final long DIAG_LOG_INTERVAL_NANOS = 1_000_000_000L;
     private static final int STATE_READBACK_RING = 6;
+    private final RtExposureReadbacks readbacks = new RtExposureReadbacks(STATE_READBACK_RING);
 
     private static final class ReadbackSlot {
         final RtBuffer buffer;
         final RtGpuExecutor.TrackedGraphicsUse graphicsUse = new RtGpuExecutor.TrackedGraphicsUse();
-        boolean valid;
-        int resetSequence;
-
         ReadbackSlot(RtBuffer buffer) {
             this.buffer = buffer;
+        }
+
+        ExposureStateData read() {
+            buffer.invalidate();
+            return ExposureStateData.read(MemoryUtil.memByteBuffer(
+                    buffer.mapped, ExposureStateData.BYTE_SIZE).order(ByteOrder.nativeOrder()));
         }
     }
 
@@ -97,18 +103,26 @@ public final class RtExposure {
         if (!Float.isFinite(residualExposure) || residualExposure <= 0.0f) {
             throw new IllegalArgumentException("Invalid residual exposure " + residualExposure);
         }
-        Mode currentMode = mode();
         float pre = preExposure();
         float absolute = pre * residualExposure;
-        if (currentMode != Mode.AUTO || state == null || state.mapped == 0L) {
-            float ev = manualEv();
-            return new CaptureMetadata(pre, residualExposure, absolute, currentMode.configName,
-                    Float.NaN, ev, ev);
+        if (frameMode == Mode.MANUAL) {
+            return new CaptureMetadata(pre, residualExposure, absolute, frameMode.configName,
+                    Float.NaN, frameManualEv, frameManualEv);
         }
-        state.invalidate();
-        ExposureStateData snapshot = readState();
-        return new CaptureMetadata(pre, residualExposure, absolute, currentMode.configName,
+        int slot = readbacks.lastPublished();
+        if (frameMode != Mode.AUTO || stateReadbacks == null || slot < 0) {
+            throw new IllegalStateException("No completed exposure snapshot for this capture");
+        }
+        // The EXR caller has drained graphics. Match the image to its own copy, not the older
+        // pre-exposure prediction or a direct host read from the live GPU controller.
+        ExposureStateData snapshot = stateReadbacks[slot].read();
+        return new CaptureMetadata(pre, residualExposure, absolute, frameMode.configName,
                 snapshot.evScene(), snapshot.evTarget(), snapshot.evApplied());
+    }
+
+    /** Called after device idle on resize, before any view can be recycled. */
+    public void invalidateOutputBindings() {
+        if (pipeline != null) pipeline.invalidateOutputBindings();
     }
 
     public void ensureResources(RtContext ctx) {
@@ -160,7 +174,7 @@ public final class RtExposure {
         if (image == null) {
             throw new IllegalStateException("RT exposure image not created");
         }
-        if (mode() == Mode.AUTO) {
+        if (frameMode == Mode.AUTO) {
             recordAuto(ctx, cmd, stack, traceColor, guideDepth, guideAlbedo);
             return;
         }
@@ -202,6 +216,8 @@ public final class RtExposure {
         resetRequested = true;
         resetSequence = 0;
         stateReadbackIndex = -1;
+        readbacks.reset();
+        frameMode = null;
         pendingStateReadback = null;
         completedState = null;
         framePreExposure = 1.0f;
@@ -246,7 +262,7 @@ public final class RtExposure {
      * consumed until its graphics timeline value completes, so the host never races the live storage buffer.
      */
     public void recordStateReadback(VkCommandBuffer cmd, MemoryStack stack) {
-        if (mode() != Mode.AUTO || pendingStateReadback == null) {
+        if (pendingStateReadback == null) {
             return;
         }
         VkBufferMemoryBarrier.Buffer toTransfer = VkBufferMemoryBarrier.calloc(1, stack);
@@ -264,6 +280,24 @@ public final class RtExposure {
         VkBufferCopy.Buffer copy = VkBufferCopy.calloc(1, stack)
                 .srcOffset(0L).dstOffset(0L).size(ExposureStateData.BYTE_SIZE);
         VK10.vkCmdCopyBuffer(cmd, state.handle, pendingStateReadback.buffer.handle, copy);
+        // Timeline completion orders host access but does not transfer writes to the host domain.
+        // Limit this dependency to the copy; invalidate non-coherent mappings only after completion.
+        VkBufferMemoryBarrier.Buffer toHost = hostReadBarrier(stack, pendingStateReadback.buffer.handle);
+        VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK10.VK_PIPELINE_STAGE_HOST_BIT, 0, null, toHost, null);
+    }
+
+    static VkBufferMemoryBarrier.Buffer hostReadBarrier(MemoryStack stack, long destination) {
+        VkBufferMemoryBarrier.Buffer toHost = VkBufferMemoryBarrier.calloc(1, stack);
+        toHost.get(0).sType$Default()
+                .srcAccessMask(VK10.VK_ACCESS_TRANSFER_WRITE_BIT)
+                .dstAccessMask(VK10.VK_ACCESS_HOST_READ_BIT)
+                .srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+                .buffer(destination)
+                .offset(0L)
+                .size(ExposureStateData.BYTE_SIZE);
+        return toHost;
     }
 
     /** Attach the readback copy only after the command buffer has been accepted for frame submission. */
@@ -271,9 +305,8 @@ public final class RtExposure {
         if (pendingStateReadback == null) {
             return;
         }
-        pendingStateReadback.resetSequence = resetSequence;
-        pendingStateReadback.valid = true;
         pendingStateReadback.graphicsUse.mark(graphicsUse);
+        readbacks.published(stateReadbackIndex, graphicsUse.value());
         pendingStateReadback = null;
     }
 
@@ -390,7 +423,7 @@ public final class RtExposure {
                 ? "auto(key=" + autoConfig.key + ", minEv=" + autoConfig.minEv + ", maxEv=" + autoConfig.maxEv
                 + ", adaptDarken=" + autoConfig.adaptDarken + ", adaptBrighten=" + autoConfig.adaptBrighten
                 + ", evBias=" + autoConfig.evBias + ", percentiles=" + autoConfig.lowPercentile
-                + ".." + autoConfig.highPercentile + ", stride=" + autoConfig.stride
+                + ".." + autoConfig.highPercentile + ", requestedStride=" + autoConfig.stride
                 + ", centerWeight=" + autoConfig.centerWeightSigma + "/" + autoConfig.centerWeightFloor
                 + ", skyCap=" + autoConfig.skyWeightCap
                 + ", emissiveCap=" + autoConfig.emissiveWeightCap
@@ -441,10 +474,13 @@ public final class RtExposure {
      */
     public void beginFrame(RtGpuExecutor.GraphicsUseWaiter graphicsUseWaiter) {
         Mode currentMode = mode();
-        boolean reset = currentMode == Mode.AUTO && resetRequested;
+        boolean reset = currentMode == Mode.AUTO && (resetRequested || frameMode != Mode.AUTO);
+        frameMode = currentMode;
+        frameManualEv = manualEv();
         if (reset) {
             resetSequence++;
             lastFrameNanos = 0L;
+            readbacks.reset();
             completedState = null;
             resetRequested = false;
         }
@@ -454,10 +490,9 @@ public final class RtExposure {
             stateReadbackIndex = (stateReadbackIndex + 1) % stateReadbacks.length;
             ReadbackSlot slot = stateReadbacks[stateReadbackIndex];
             graphicsUseWaiter.await(slot.graphicsUse);
-            if (slot.valid && slot.resetSequence == resetSequence) {
-                slot.buffer.invalidate();
-                completedState = ExposureStateData.read(MemoryUtil.memByteBuffer(
-                        slot.buffer.mapped, ExposureStateData.BYTE_SIZE).order(ByteOrder.nativeOrder()));
+            int latest = readbacks.takeCompleted(graphicsUseWaiter.completedValue());
+            if (latest >= 0) {
+                completedState = stateReadbacks[latest].read();
             }
             pendingStateReadback = slot;
         }
@@ -508,10 +543,6 @@ public final class RtExposure {
 
     private ByteBuffer stateDataBuffer() {
         return MemoryUtil.memByteBuffer(state.mapped, ExposureStateData.BYTE_SIZE).order(ByteOrder.nativeOrder());
-    }
-
-    private ExposureStateData readState() {
-        return ExposureStateData.read(stateDataBuffer());
     }
 
     record AutoConfig(float key, float minEv, float maxEv, float adaptDarken, float adaptBrighten,

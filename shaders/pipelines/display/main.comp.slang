@@ -6,6 +6,7 @@
 
 import display_common;
 import display_color;
+import display_detail;
 import bindings;
 
 [[vk::push_constant]] DisplayPush pc;
@@ -15,7 +16,6 @@ import bindings;
 // drift the LUT fetch reads the wrong shelf of the LUT everywhere, silently.
 static const float LUT_SHAPER_LO_STOPS = -12.0;
 static const float LUT_SHAPER_HI_STOPS = 12.0;
-static const float3 ACESCG_LUMA = float3(0.27222872, 0.67408177, 0.05368952);
 static const float MID_GREY_ACESCG = 0.18;
 
 float3 shaperEncode(float3 linearColor) {
@@ -39,22 +39,13 @@ float3 shaperDecode(float3 shaped) {
             clamp(shaped, 0.0, 1.0)));
 }
 
-float3 applyLook(float3 exposedAcesCg) {
-    if (pc.lookEnabled == 0) {
-        return exposedAcesCg;
-    }
-    float3 uvw = shaperEncode(exposedAcesCg);
-    float3 shaped = lookLut.SampleLevel(lutTexCoord(uvw, pc.lookLutSize), 0.0).rgb;
-    return shaperDecode(shaped);
-}
-
 float3 sampleBloom(int2 outputPixel, uint outputWidth, uint outputHeight) {
     float2 uv = (float2(outputPixel) + 0.5) / float2(outputWidth, outputHeight);
     return bloomImage.SampleLevel(uv, 0.0).rgb;
 }
 
 float perceptualLuma(float3 exposedColor) {
-    return sqrt(max(dot(exposedColor, ACESCG_LUMA), 0.0));
+    return sqrt(max(dot(exposedColor, DISPLAY_AP1_LUMA), 0.0));
 }
 
 // False for +/-Inf AND for NaN: an ordered float comparison against NaN is false, and the magnitude
@@ -80,49 +71,24 @@ float sampleTileLuma(int2 coord, int maxX, int maxY, float exposure) {
 // 5-tap neighbourhood min/max so DLSS-RR upscaled block textures gain crisp micro-detail with zero
 // specular ringing or dark halos, while scaling RGB uniformly to preserve exact ACEScg chromaticity.
 float3 sharpenExposedFromTile(uint2 localId, float3 centerExposed, float lC, float strength) {
-    if (lC <= 1.0e-5) {
-        return centerExposed;
-    }
     uint lx = localId.x + 1u;
     uint ly = localId.y + 1u;
     float lN = tileLuma[ly - 1u][lx];
     float lS = tileLuma[ly + 1u][lx];
     float lW = tileLuma[ly][lx - 1u];
     float lE = tileLuma[ly][lx + 1u];
-    if (lN < 0.0 || lS < 0.0 || lW < 0.0 || lE < 0.0) {
-        return centerExposed;
-    }
-
-    float minL = min(lC, min(min(lN, lS), min(lW, lE)));
-    float maxL = max(lC, max(max(lN, lS), max(lW, lE)));
-    // Compress into [0,1] shoulder so HDR highlights taper the negative lobe automatically.
-    float normMax = maxL / (1.0 + maxL);
-    float normMin = minL / (1.0 + maxL);
-    float amp = sqrt(clamp(min(normMin, max(1.0 - normMax, 0.0)) / max(normMax, 1.0e-4), 0.0, 1.0));
-    float peak = -1.0 / lerp(8.0, 4.5, strength);
-    float wTap = amp * peak;
-    float denom = max(1.0 + 4.0 * wTap, 1.0e-4);
-    float sharpL = clamp((lC + wTap * (lN + lS + lW + lE)) / denom, minL, maxL);
-    float ratio = (sharpL * sharpL) / max(lC * lC, 1.0e-8);
-    return centerExposed * ratio;
+    return centerExposed * sharpenScale(lC, float4(lN, lS, lW, lE), strength);
 }
 
 // Scene-referred filmic log-contrast (pivoted at 18% mid-grey with soft highlight shoulder) and
 // luminance-preserving perceptual vibrance, shared identically by SDR and HDR10 PQ output transforms.
-float3 gradeSceneAcesCg(float3 color) {
+float3 gradeSceneAcesCg(float3 color, bool neutralContrast, bool neutralVibrance) {
     if (!finiteColor(color)) {
         return float3(0.0);
     }
-    bool neutralContrast = abs(pc.contrast - 1.0) <= 1.0e-4;
-    bool neutralVibrance = abs(pc.vibrance - 1.0) <= 1.0e-4;
-    // Strict identity pass-through at neutral defaults so the look-LUT output reaches the display
-    // transform untouched with zero numerical drift.
-    if (neutralContrast && neutralVibrance) {
-        return color;
-    }
     float3 graded = max(color, float3(0.0));
     if (!neutralContrast) {
-        float y = dot(graded, ACESCG_LUMA);
+        float y = dot(graded, DISPLAY_AP1_LUMA);
         if (y > 1.0e-6) {
             float stops = log2(y / MID_GREY_ACESCG);
             float delta = (pc.contrast - 1.0) / (1.0 + 0.06 * stops * stops);
@@ -134,24 +100,7 @@ float3 gradeSceneAcesCg(float3 color) {
         }
     }
     if (!neutralVibrance) {
-        float luma = dot(graded, ACESCG_LUMA);
-        float maxC = max(graded.r, max(graded.g, graded.b));
-        float minC = min(graded.r, min(graded.g, graded.b));
-        float sat = (maxC - minC) / max(maxC, 1.0e-4);
-        float boost = pc.vibrance >= 1.0
-                ? 1.0 + (pc.vibrance - 1.0) * (1.0 - sat * 0.65)
-                : max(pc.vibrance, 0.0);
-        float3 vibr = float3(luma) + (graded - float3(luma)) * boost;
-        // Clamping a negative low channel would move ACEScg luma. When that happens, clamp to zero and
-        // uniformly rescale the remaining non-negative channels so the authored luminance is restored.
-        if (any(vibr < float3(0.0))) {
-            vibr = max(vibr, float3(0.0));
-            float luma2 = dot(vibr, ACESCG_LUMA);
-            if (luma2 > 1.0e-6 && luma > 0.0) {
-                vibr *= luma / luma2;
-            }
-        }
-        graded = vibr;
+        graded = vibranceAcesCg(graded, pc.vibrance);
         if (!finiteColor(graded)) {
             return float3(0.0);
         }
@@ -159,58 +108,27 @@ float3 gradeSceneAcesCg(float3 color) {
     return graded;
 }
 
-// Artistic gamma after the view/display transform. Apply the curve to display luminance and scale
-// RGB uniformly instead of exponentiating each channel: this lifts shadows/midtones without pulling
-// chromaticities toward white. The uniform scale is limited at the display boundary so saturated
-// colors preserve their channel ratios instead of clipping individual channels.
-static const float3 BT709_LUMA = float3(0.2126, 0.7152, 0.0722);
-static const float3 BT2020_LUMA = float3(0.2627, 0.6780, 0.0593);
-
-float3 luminanceGamma(float3 linearDisplayColor, float3 lumaCoefficients) {
-    float3 color = clamp(linearDisplayColor, 0.0, 1.0);
-    float luminance = dot(color, lumaCoefficients);
-    if (luminance <= 0.0) {
-        return color;
+// The look LUT already returns log-shaped scene values in the exact domain
+// required by BOTH output LUTs. Bypass exp2 -> log2 for neutral grading and
+// share the final coordinates even when HDR and SDR are rendered together.
+float3 displayCoordinates(float3 exposed, out bool black) {
+    bool neutralContrast = abs(pc.contrast - 1.0) <= 1.0e-4;
+    bool neutralVibrance = abs(pc.vibrance - 1.0) <= 1.0e-4;
+    float3 shaped = shaperEncode(exposed);
+    if (pc.lookEnabled != 0) {
+        shaped = saturate(lookLut.SampleLevel(lutTexCoord(shaped, pc.lookLutSize), 0.0).rgb);
     }
-
-    float adjustedLuminance = pow(luminance, clamp(pc.gamma, 0.1, 5.0));
-    float scale = adjustedLuminance / luminance;
-    float maxChannel = max(color.r, max(color.g, color.b));
-    float gamutLimitedScale = 1.0 / max(maxChannel, 1.0e-8);
-    return color * min(scale, gamutLimitedScale);
-}
-
-float3 displayGammaSdr(float3 displayColor) {
-    float3 code = clamp(displayColor, 0.0, 1.0);
-    if (abs(pc.gamma - 1.0) < 1.0e-6) {
-        return code;
+    // Inspect the look output, not just the input: an authored lift is intentional.
+    // Decoding the first shelf would turn true black into 2^-12 before grading.
+    black = displayBlackShelf(shaped);
+    if (!black && (!neutralContrast || !neutralVibrance)) {
+        // Without a look, grade the original unclipped scene, not a shaper round trip.
+        float3 linear = pc.lookEnabled != 0 ? shaperDecode(shaped) : exposed;
+        float3 graded = gradeSceneAcesCg(linear, neutralContrast, neutralVibrance);
+        shaped = shaperEncode(graded);
+        black = displayBlackShelf(shaped);
     }
-    return clamp(srgbEncode(luminanceGamma(srgbDecode(code), BT709_LUMA)), 0.0, 1.0);
-}
-
-float3 displayGammaHdr(float3 pqColor) {
-    if (abs(pc.gamma - 1.0) < 1.0e-6) {
-        return clamp(pqColor, 0.0, 1.0);
-    }
-    float peak = max(pc.hdrPeakNits, 1.0);
-    float3 normalizedNits = clamp(pqDecode(pqColor) / peak, 0.0, 1.0);
-    float3 adjustedNits = peak * luminanceGamma(normalizedNits, BT2020_LUMA);
-    return clamp(pqEncode(adjustedNits), 0.0, 1.0);
-}
-
-// Exposure -> log2 shaper -> trilinear LUT fetch. The LUT already bakes in ACES 2.0's gamut mapping to
-// BT.709 and the sRGB OETF, so its output goes straight to outputImage. Single mip (RtToneLut), so an
-// explicit level-0 SampleLevel is exact, not an approximation.
-float3 tonemap(float3 lookedAcesCg) {
-    float3 uvw = shaperEncode(lookedAcesCg);
-    return displayGammaSdr(toneLut.SampleLevel(lutTexCoord(uvw, pc.lutSize), 0.0).rgb);
-}
-
-// Same shaper as tonemap() but sampling the HDR LUT, whose range is already PQ-encoded BT.2020 -- no
-// separate encode or UI-brightness mapping needed.
-float3 tonemapHdr(float3 lookedAcesCg) {
-    float3 uvw = shaperEncode(lookedAcesCg);
-    return displayGammaHdr(hdrToneLut.SampleLevel(lutTexCoord(uvw, pc.lutSize), 0.0).rgb);
+    return lutTexCoord(shaped, pc.lutSize);
 }
 
 [shader("compute")]
@@ -282,13 +200,13 @@ void main(uint3 dispatchId : SV_DispatchThreadID, uint3 groupId : SV_GroupID,
             exposedAcesCg += max(bloom, float3(0.0)) * pc.bloomStrength;
         }
     }
-    float3 lookedAcesCg = gradeSceneAcesCg(applyLook(exposedAcesCg));
-    float3 sdr = all(lookedAcesCg <= float3(0.0))
-            ? float3(0.0)
-            : ditherSdr8Bit(tonemap(lookedAcesCg), pix);
-    outputImage[pix] = float4(sdr, 1.0);
+    bool black;
+    float3 coords = displayCoordinates(exposedAcesCg, black);
+    float3 sdr = displayGammaSdr(toneLut.SampleLevel(coords, 0.0).rgb, pc.gamma, black);
+    outputImage[pix] = float4(ditherSdr8Bit(sdr, pix), 1.0);
 
     if (pc.hdrEnabled != 0) {
-        hdrImage[pix] = float4(ditherPq10Bit(tonemapHdr(lookedAcesCg), pix), 1.0);
+        float3 pq = displayGammaHdr(hdrToneLut.SampleLevel(coords, 0.0).rgb, pc.gamma, pc.hdrPeakNits, black);
+        hdrImage[pix] = float4(ditherPq10Bit(pq, pix), 1.0);
     }
 }
