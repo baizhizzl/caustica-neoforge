@@ -430,7 +430,7 @@ public final class RtEntityCapture implements VertexConsumer {
                 len = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
             }
         }
-        boolean hasValidNormal = len > 1.0e-6f;
+        boolean hasValidNormal = Float.isFinite(len) && len > 1.0e-6f;
         if (hasValidNormal) {
             nx /= len;
             ny /= len;
@@ -451,9 +451,18 @@ public final class RtEntityCapture implements VertexConsumer {
         int base = verts.size() / 3;
         for (int i = 0; i < 4; i++) {
             int p = positionIndex(corners, i);
-            verts.add(offset ? x[p] + nx * off : x[p]);
-            verts.add(offset ? y[p] + ny * off : y[p]);
-            verts.add(offset ? z[p] + nz * off : z[p]);
+            float px = offset ? x[p] + nx * off : x[p];
+            float py = offset ? y[p] + ny * off : y[p];
+            float pz = offset ? z[p] + nz * off : z[p];
+            if (!EntityTransforms.finitePosition(px, py, pz)) {
+                // Publish whole quads only. Motion history and BLAS uploads share these vertex indices.
+                verts.size(base * 3);
+                uvList.size(base * 2);
+                return;
+            }
+            verts.add(px);
+            verts.add(py);
+            verts.add(pz);
             uvList.add(remapUv ? uvU0 + u[i] * uvDU : u[i]);
             uvList.add(remapUv ? uvV0 + v[i] * uvDV : v[i]);
         }

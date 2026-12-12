@@ -10,6 +10,30 @@ class EntityTransformsTest {
     };
 
     @Test
+    void nonFiniteFitsNeverCheckOutAMatrix() {
+        EntityTransforms pool = new EntityTransforms(1);
+        float[] slot = pool.translation(1, 2, 3);
+        pool.reset();
+        for (float invalid : new float[]{Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY}) {
+            for (int i = 0; i < REF.length; i++) {
+                float[] bad = REF.clone();
+                bad[i] = invalid;
+                assertNull(pool.fitYaw(REF, bad, 4, 0, 0, 0));
+                assertNull(pool.fitYaw(bad, REF, 4, 0, 0, 0));
+            }
+            assertThrows(IllegalArgumentException.class, () -> pool.translation(invalid, 0, 0));
+            assertNull(pool.fitYaw(REF, REF, 4, invalid, 0, 0));
+            assertNull(pool.fitYaw(REF, REF, 4, 0, invalid, 0));
+            assertNull(pool.fitYaw(REF, REF, 4, 0, 0, invalid));
+        }
+        float[] origin = {0, 0, 0};
+        float[] far = {Float.MAX_VALUE, 0, 0};
+        assertNull(pool.fitYaw(origin, far, 1, Float.MAX_VALUE, 0, 0));
+        assertArrayEquals(translation(1, 2, 3), slot);
+        assertSame(slot, pool.fitYaw(REF, REF, 4, 0, 0, 0));
+    }
+
+    @Test
     void instancesStayIndependentUntilTheirOwnSlotResets() {
         EntityTransforms current = new EntityTransforms(1);
         EntityTransforms other = new EntityTransforms(1);

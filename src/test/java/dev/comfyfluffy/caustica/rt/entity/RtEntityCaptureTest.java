@@ -15,6 +15,34 @@ final class RtEntityCaptureTest {
     private static final float[] V = {0f, 0f, 1f, 1f};
 
     @Test
+    void invalidQuadLeavesNoPartialPositionsUvsOrTriangleMetadata() {
+        for (float invalid : new float[]{Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY}) {
+            for (int corner = 0; corner < 4; corner++) {
+                RtEntityCapture capture = new RtEntityCapture();
+                addQuad(capture, RtAccel.ENTITY_BUCKET_OPAQUE, 11);
+                float[] x = X.clone();
+                x[corner] = invalid;
+                capture.addDirectQuad(x, Y, Z, U, V, 0f, 0f, 1f, -1);
+                capture.addIndexedDirectQuad(X, x, Z, new int[]{3, 2, 1, 0}, U, V, 0f, 0f, 1f, -1);
+                for (int i = 0; i < 4; i++) {
+                    capture.addVertex(X[i], Y[i], i == corner ? invalid : Z[i],
+                            -1, U[i], V[i], 0, 0, 0, 0, 1);
+                }
+                addQuad(capture, RtAccel.ENTITY_BUCKET_ANY_HIT, 22);
+
+                RtEntityCapture clean = new RtEntityCapture();
+                addQuad(clean, RtAccel.ENTITY_BUCKET_OPAQUE, 11);
+                addQuad(clean, RtAccel.ENTITY_BUCKET_ANY_HIT, 22);
+                assertEquals(clean.verts, capture.verts);
+                assertEquals(clean.uvList, capture.uvList);
+                assertEquals(clean.idx, capture.idx);
+                assertEquals(clean.prim, capture.prim);
+                assertEquals(clean.alphaBuckets, capture.alphaBuckets);
+            }
+        }
+    }
+
+    @Test
     void packsTrianglesIntoFixedAlphaBucketOrder() {
         RtEntityCapture capture = new RtEntityCapture();
         addQuad(capture, RtAccel.ENTITY_BUCKET_ANY_HIT, 22);

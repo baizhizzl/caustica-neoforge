@@ -29,7 +29,12 @@ final class EntityTransforms {
         return matrices.get(cursor++);
     }
 
+    static boolean finitePosition(float x, float y, float z) {
+        return Float.isFinite(x) && Float.isFinite(y) && Float.isFinite(z);
+    }
+
     float[] translation(float x, float y, float z) {
+        if (!finitePosition(x, y, z)) throw new IllegalArgumentException("Non-finite TLAS translation");
         float[] m = next();
         m[0] = 1f; m[1] = 0f; m[2] = 0f; m[3] = x;
         m[4] = 0f; m[5] = 1f; m[6] = 0f; m[7] = y;
@@ -43,7 +48,7 @@ final class EntityTransforms {
      * deformation take the full path.
      */
     float[] fitYaw(float[] ref, float[] cur, int vc, float x, float y, float z) {
-        if (vc == 0) {
+        if (vc <= 0) {
             return null;
         }
         // Centroid-align, then the least-squares rotation angle about Y for
@@ -75,17 +80,23 @@ final class EntityTransforms {
             float ex = (rx * cos + rz * sin) - (cur[i * 3] - ccx);
             float ey = ry - (cur[i * 3 + 1] - ccy);
             float ez = (-rx * sin + rz * cos) - (cur[i * 3 + 2] - ccz);
-            if (Math.abs(ex) > RIGID_FIT_EPS || Math.abs(ey) > RIGID_FIT_EPS || Math.abs(ez) > RIGID_FIT_EPS) {
+            // Require each residual to be within tolerance so that NaN also rejects the fit.
+            if (!(Math.abs(ex) <= RIGID_FIT_EPS && Math.abs(ey) <= RIGID_FIT_EPS
+                    && Math.abs(ez) <= RIGID_FIT_EPS)) {
                 return null;
             }
         }
         // p_out = R·(p − cr) + cc  ⇒  t = cc − R·cr.
         float rcx = crx * cos + crz * sin;
         float rcz = -crx * sin + crz * cos;
+        float tx = (ccx - rcx) + x;
+        float ty = (ccy - cry) + y;
+        float tz = (ccz - rcz) + z;
+        if (!finitePosition(tx, ty, tz)) return null;
         float[] m = next();
-        m[0] = cos;  m[1] = 0f; m[2] = sin; m[3] = (ccx - rcx) + x;
-        m[4] = 0f;   m[5] = 1f; m[6] = 0f;  m[7] = (ccy - cry) + y;
-        m[8] = -sin; m[9] = 0f; m[10] = cos; m[11] = (ccz - rcz) + z;
+        m[0] = cos;  m[1] = 0f; m[2] = sin; m[3] = tx;
+        m[4] = 0f;   m[5] = 1f; m[6] = 0f;  m[7] = ty;
+        m[8] = -sin; m[9] = 0f; m[10] = cos; m[11] = tz;
         return m;
     }
 }

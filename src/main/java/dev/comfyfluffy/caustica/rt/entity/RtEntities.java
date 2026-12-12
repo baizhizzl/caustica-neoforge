@@ -747,6 +747,7 @@ public final class RtEntities {
             double ix;
             double iy;
             double iz;
+            float relX, relY, relZ;
             int id = entity.getId();
             EntityPrev prev = prevVerts.get(id);
             capture.reset(prev != null ? prev.size / 3 : 0);
@@ -763,6 +764,10 @@ public final class RtEntities {
                 ix = state.x;
                 iy = state.y;
                 iz = state.z;
+                relX = (float) (ix - rbx);
+                relY = (float) (iy - rby);
+                relZ = (float) (iz - rbz);
+                if (!EntityTransforms.finitePosition(relX, relY, relZ)) continue;
                 // extractEntity already ran EntityRenderer.extractNameTags (shouldShowName, crosshair-look,
                 // distance cutoff, the attachment point) as a normal part of building the render state — no
                 // need to reimplement any of that here, just read the result. Name tags billboard to face
@@ -820,9 +825,6 @@ public final class RtEntities {
             if (capture.isEmpty()) {
                 continue; // non-model entity (arrow/etc.) — no body geometry captured
             }
-            float relX = (float) (ix - rbx);
-            float relY = (float) (iy - rby);
-            float relZ = (float) (iz - rbz);
             if (glow && !firstPersonSelf) {
                 // Vanilla never draws the local player's own body in first person (no model to outline —
                 // only the held-item hand), so it never shows the Glowing outline on yourself either. Our
@@ -1071,9 +1073,10 @@ public final class RtEntities {
                     }
                     particleCenter(vertBefore, vertAfter, particleCenterScratch);
                     // pointInFrustum wants the world position: rebased center + rebase origin (in double).
-                    if (!frustum.pointInFrustum((double) particleCenterScratch[0] + rbx,
-                            (double) particleCenterScratch[1] + rby,
-                            (double) particleCenterScratch[2] + rbz)) {
+                    if (!EntityTransforms.finitePosition(particleCenterScratch[0], particleCenterScratch[1], particleCenterScratch[2])
+                            || !frustum.pointInFrustum((double) particleCenterScratch[0] + rbx,
+                                    (double) particleCenterScratch[1] + rby,
+                                    (double) particleCenterScratch[2] + rbz)) {
                         capture.verts.size(vb); // off-screen → truncate this particle back out (clean quad boundary)
                         capture.idx.size(ib);
                         capture.uvList.size(ub);
@@ -1114,12 +1117,12 @@ public final class RtEntities {
             if (vz < minZ) minZ = vz;
             else if (vz > maxZ) maxZ = vz;
         }
-        float cx = (minX + maxX) * 0.5f;
-        float cy = (minY + maxY) * 0.5f;
-        float cz = (minZ + maxZ) * 0.5f;
-        float hx = (maxX - minX) * 0.5f;
-        float hy = (maxY - minY) * 0.5f;
-        float hz = (maxZ - minZ) * 0.5f;
+        float cx = minX * 0.5f + maxX * 0.5f;
+        float cy = minY * 0.5f + maxY * 0.5f;
+        float cz = minZ * 0.5f + maxZ * 0.5f;
+        float hx = maxX * 0.5f - minX * 0.5f;
+        float hy = maxY * 0.5f - minY * 0.5f;
+        float hz = maxZ * 0.5f - minZ * 0.5f;
         for (int i = 0; i < vertFloats; i += 3) {
             v[i] -= cx;
             v[i + 1] -= cy;
