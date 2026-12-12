@@ -104,14 +104,6 @@ final class RtTerrainLightChangeTest {
         assertTrue(RtTerrain.shouldRebase(true, false, 0, 64, 0, 0, 64, 0, 256));
     }
 
-    @Test
-    void dirtyGroupExcludesSectionsWithoutReadyNeighborChunks() {
-        assertTrue(RtTerrain.canGroupDirtySection(true, true, true));
-        assertFalse(RtTerrain.canGroupDirtySection(true, true, false));
-        assertFalse(RtTerrain.canGroupDirtySection(true, false, true));
-        assertFalse(RtTerrain.canGroupDirtySection(false, true, true));
-    }
-
     private static SectionGeom publishStub(RtSectionTable table,
                                            Long2ObjectOpenHashMap<SectionGeom> resident,
                                            LongOpenHashSet published,

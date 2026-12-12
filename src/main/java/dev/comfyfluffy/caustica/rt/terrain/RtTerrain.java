@@ -479,8 +479,9 @@ public final class RtTerrain {
                     handleChunkBiomesReplaced(columnX(column), columnZ(column), loY, hiY);
                 }
             }
+            RtSectionScheduler.Ready ready = (x, z) -> neighborChunksReady(chunkSource, x, z);
             dirtyEventDrain.drain((x0, y0, z0, x1, y1, z1) ->
-                    handleDirtyEvent(chunkSource, x0, y0, z0, x1, y1, z1));
+                    handleDirtyEvent(ready, x0, y0, z0, x1, y1, z1));
         }
         // Dispatch/drain/build normally runs per render frame (RtComposite → frame()). If no frame has
         // streamed recently — loading screen, no world rendering — drive it from here with the bigger
@@ -651,7 +652,7 @@ public final class RtTerrain {
         }
     }
 
-    private void handleDirtyEvent(ClientChunkCache chunkSource, int x0, int y0, int z0, int x1, int y1, int z1) {
+    void handleDirtyEvent(RtSectionScheduler.Ready ready, int x0, int y0, int z0, int x1, int y1, int z1) {
         if (x0 == x1 && y0 == y1 && z0 == z1) {
             handleDirtySection(sectionKey(x0, y0, z0), NO_DIRTY_GROUP);
             return;
@@ -665,7 +666,7 @@ public final class RtTerrain {
         }
         int groupMembers = 0;
         for (LongIterator it = editKeys.iterator(); it.hasNext(); ) {
-            if (canGroupDirtySection(chunkSource, it.nextLong())) {
+            if (canGroupDirtySection(ready, it.nextLong())) {
                 groupMembers++;
             }
         }
@@ -681,20 +682,16 @@ public final class RtTerrain {
             long key = it.nextLong();
             long memberGroup = groupId != NO_DIRTY_GROUP
                     && dirtyGroups.containsKey(groupId)
-                    && canGroupDirtySection(chunkSource, key) ? groupId : NO_DIRTY_GROUP;
+                    && canGroupDirtySection(ready, key) ? groupId : NO_DIRTY_GROUP;
             if (!handleDirtySection(key, memberGroup) && memberGroup != NO_DIRTY_GROUP) {
                 cancelDirtyGroup(memberGroup);
             }
         }
     }
 
-    private boolean canGroupDirtySection(ClientChunkCache chunkSource, long key) {
+    private boolean canGroupDirtySection(RtSectionScheduler.Ready ready, long key) {
         return desired.contains(key) && (resident.containsKey(key) || empty.contains(key))
-                && neighborChunksReady(chunkSource, sectionX(key), sectionZ(key));
-    }
-
-    static boolean canGroupDirtySection(boolean isDesired, boolean tracked, boolean neighborsReady) {
-        return isDesired && tracked && neighborsReady;
+                && ready.test(sectionX(key), sectionZ(key));
     }
 
     private void invalidateCompleted(long key, long dirtyGroup) {

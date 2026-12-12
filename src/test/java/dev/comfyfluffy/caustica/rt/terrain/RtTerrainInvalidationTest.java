@@ -28,6 +28,56 @@ final class RtTerrainInvalidationTest {
     }
 
     @Test
+    void dirtyGroupIncludesOnlyTrackedDesiredSectionsWithReadyNeighbors() throws ReflectiveOperationException {
+        long loaded = sectionKey(-2, 1, 3);
+        long enclosed = sectionKey(-1, 1, 3);
+        long blocked = sectionKey(0, 1, 3);
+        long untracked = sectionKey(1, 1, 3);
+        long outside = sectionKey(2, 1, 3);
+        desired.addAll(LongArrayList.of(loaded, enclosed, blocked, untracked));
+        empty.addAll(LongArrayList.of(enclosed, blocked, outside));
+        Long2ObjectOpenHashMap<RtSectionTable.SectionGeom> resident = field(terrain, "resident");
+        resident.put(loaded, new RtSectionTable.SectionGeom(loaded, null, null, null,
+                new int[4], -32, 16, 48, null));
+
+        terrain.handleDirtyEvent((x, z) -> {
+            assertEquals(3, z);
+            assertTrue(x >= -2 && x <= 0, "only tracked desired columns need a neighbor probe");
+            return x != 0;
+        }, -2, 1, 3, 2, 1, 3);
+
+        Long2LongOpenHashMap queued = field(terrain, "queuedDirtyGroup");
+        RtSectionScheduler.Queue reextract = field(terrain, "reextract");
+        assertEquals(2, queued.size());
+        assertNotEquals(0L, queued.get(loaded));
+        assertEquals(queued.get(loaded), queued.get(enclosed));
+        assertTrue(reextract.contains(loaded));
+        assertTrue(missing.contains(enclosed));
+        assertTrue(missing.contains(blocked));
+        assertTrue(missing.contains(untracked));
+        assertFalse(missing.contains(outside));
+
+        // A single-section edit supersedes the group but must preserve both queued builds.
+        terrain.handleDirtyEvent((x, z) -> fail("single edit cannot form a group"), -1, 1, 3, -1, 1, 3);
+        assertTrue(queued.isEmpty());
+        assertTrue(reextract.contains(loaded));
+        assertTrue(missing.contains(enclosed));
+    }
+
+    @Test
+    void oneEligibleSectionDoesNotWaitForABlockedSibling() throws ReflectiveOperationException {
+        long first = sectionKey(0, 0, 0);
+        long second = sectionKey(0, 0, 1);
+        desired.addAll(LongArrayList.of(first, second));
+        empty.addAll(desired);
+        terrain.handleDirtyEvent((x, z) -> z == 0, 0, 0, 0, 0, 0, 1);
+        Long2LongOpenHashMap queued = field(terrain, "queuedDirtyGroup");
+        assertTrue(queued.isEmpty());
+        assertTrue(missing.contains(first));
+        assertTrue(missing.contains(second));
+    }
+
+    @Test
     void replacingAChunkCanExposeAnEnclosedNeighbor() throws ReflectiveOperationException {
         long neighbor = sectionKey(-1, -2, 0);
         long distant = sectionKey(-2, -2, 0);
