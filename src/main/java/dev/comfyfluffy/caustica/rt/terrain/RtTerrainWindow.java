@@ -22,7 +22,7 @@ final class RtTerrainWindow {
 
     private final Changes changes;
     private boolean[] occupied = new boolean[0];
-    private int slidesSincePoll;
+    private int pollPhase;
     private int centerX, centerZ, radius, side, loY, hiY;
 
     RtTerrainWindow(Changes changes) {
@@ -40,7 +40,7 @@ final class RtTerrainWindow {
     void sync(Loaded loaded, int x, int z, int r, int low, int high) {
         if (side == 0 || radius != r || loY != low || hiY != high
                 || Math.abs(x - centerX) > r || Math.abs(z - centerZ) > r) {
-            slidesSincePoll = 0;
+            pollPhase = 0;
             changes.beginRebuild();
             radius = r;
             side = r * 2 + 1;
@@ -58,25 +58,35 @@ final class RtTerrainWindow {
             difference(centerX, centerZ, x, z, r + 1, changes::invalidateRim);
             difference(centerX, centerZ, x, z, r, this::depart);
             difference(x, z, centerX, centerZ, r, (cx, cz, a, b) -> arrive(loaded, cx, cz));
-            // During sustained flight, overlap columns may finish loading without a stationary
-            // tick. Bound the delay without a full rescan on every section crossing.
-            if (++slidesSincePoll == 4) poll(loaded, x, z, r);
+            // Poll a stable quarter of the overlapping world rows per slide. Every column
+            // that stays in the window is revisited within four slides, regardless of direction.
+            poll(loaded, Math.max(x, centerX) - r, Math.max(z, centerZ) - r,
+                    Math.min(x, centerX) + r, Math.min(z, centerZ) + r, 4);
+            pollPhase = (pollPhase + 1) & 3;
         } else {
-            poll(loaded, x, z, r);
+            pollPhase = 0;
+            poll(loaded, x - r, z - r, x + r, z + r, 1);
         }
         centerX = x;
         centerZ = z;
     }
 
-    private void poll(Loaded loaded, int x, int z, int r) {
-        slidesSincePoll = 0;
-        // Load/unload is independent of player motion. Poll each column, not each height.
-        int row = Math.floorMod(x - r, side);
-        int start = Math.floorMod(z - r, side);
-        for (int cx = x - r; cx <= x + r; cx++) {
+    /** Include the one-section tessellation halo, not just columns with resident geometry. */
+    void drainEdits(RtEditBatch batch, int budget, RtEditBatch.Visitor visitor) {
+        if (side == 0) return;
+        int rim = radius + 1;
+        batch.drain(budget, centerX - rim, loY - 1, centerZ - rim,
+                centerX + rim, hiY + 1, centerZ + rim, visitor);
+    }
+
+    private void poll(Loaded loaded, int x0, int z0, int x1, int z1, int step) {
+        int first = x0 + Math.floorMod(pollPhase - x0, step);
+        int start = Math.floorMod(z0, side);
+        for (int cx = first; cx <= x1; cx += step) {
+            int row = Math.floorMod(cx, side) * side;
             int col = start;
-            for (int cz = z - r; cz <= z + r; cz++) {
-                int i = row * side + col;
+            for (int cz = z0; cz <= z1; cz++) {
+                int i = row + col;
                 boolean now = loaded.test(cx, cz);
                 if (now != occupied[i]) {
                     occupied[i] = now;
@@ -85,7 +95,6 @@ final class RtTerrainWindow {
                 }
                 if (++col == side) col = 0;
             }
-            if (++row == side) row = 0;
         }
     }
 

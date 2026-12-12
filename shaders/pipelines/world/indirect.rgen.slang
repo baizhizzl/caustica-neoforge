@@ -345,7 +345,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, uint cache
 
             float3 geometricNormal = n; // unrippled; ray origins offset along this
             if (isWater && waterWaves) {
-                float2 waterDomain = hitPos.xz + wp[0].waterAnchor.xy;
+                WaterDomain waterDomain = waterDomainAt(hitPos.xz, wp[0].waterAnchor.xy);
                 float waterFootprint = rayConeWidth / max(abs(dot(-rd, geometricNormal)), 0.2);
                 n = clampWaterWaveNormal(
                         applyWaterWaves(geometricNormal, waterDomain,

@@ -108,45 +108,6 @@ float3 gradeSceneAcesCg(float3 color, bool neutralContrast, bool neutralVibrance
     return graded;
 }
 
-// Artistic gamma after the view/display transform. Apply the curve to display luminance and scale
-// RGB uniformly instead of exponentiating each channel: this lifts shadows/midtones without pulling
-// chromaticities toward white. The uniform scale is limited at the display boundary so saturated
-// colors preserve their channel ratios instead of clipping individual channels.
-static const float3 BT709_LUMA = float3(0.2126, 0.7152, 0.0722);
-static const float3 BT2020_LUMA = float3(0.2627, 0.6780, 0.0593);
-
-float3 luminanceGamma(float3 linearDisplayColor, float3 lumaCoefficients) {
-    float3 color = clamp(linearDisplayColor, 0.0, 1.0);
-    float luminance = dot(color, lumaCoefficients);
-    if (luminance <= 0.0) {
-        return color;
-    }
-
-    float adjustedLuminance = pow(luminance, clamp(pc.gamma, 0.1, 5.0));
-    float scale = adjustedLuminance / luminance;
-    float maxChannel = max(color.r, max(color.g, color.b));
-    float gamutLimitedScale = 1.0 / max(maxChannel, 1.0e-8);
-    return color * min(scale, gamutLimitedScale);
-}
-
-float3 displayGammaSdr(float3 displayColor) {
-    float3 code = clamp(displayColor, 0.0, 1.0);
-    if (abs(pc.gamma - 1.0) < 1.0e-6) {
-        return code;
-    }
-    return clamp(srgbEncode(luminanceGamma(srgbDecode(code), BT709_LUMA)), 0.0, 1.0);
-}
-
-float3 displayGammaHdr(float3 pqColor) {
-    if (abs(pc.gamma - 1.0) < 1.0e-6) {
-        return clamp(pqColor, 0.0, 1.0);
-    }
-    float peak = max(pc.hdrPeakNits, 1.0);
-    float3 normalizedNits = clamp(pqDecode(pqColor) / peak, 0.0, 1.0);
-    float3 adjustedNits = peak * luminanceGamma(normalizedNits, BT2020_LUMA);
-    return clamp(pqEncode(adjustedNits), 0.0, 1.0);
-}
-
 // The look LUT already returns log-shaped scene values in the exact domain
 // required by BOTH output LUTs. Bypass exp2 -> log2 for neutral grading and
 // share the final coordinates even when HDR and SDR are rendered together.
@@ -154,18 +115,18 @@ float3 displayCoordinates(float3 exposed, out bool black) {
     bool neutralContrast = abs(pc.contrast - 1.0) <= 1.0e-4;
     bool neutralVibrance = abs(pc.vibrance - 1.0) <= 1.0e-4;
     float3 shaped = shaperEncode(exposed);
-    black = all(exposed <= float3(0.0));
     if (pc.lookEnabled != 0) {
         shaped = saturate(lookLut.SampleLevel(lutTexCoord(shaped, pc.lookLutSize), 0.0).rgb);
-        // A look may intentionally lift scene black; preserve its authored floor.
-        black = false;
     }
-    if (!neutralContrast || !neutralVibrance) {
+    // Inspect the look output, not just the input: an authored lift is intentional.
+    // Decoding the first shelf would turn true black into 2^-12 before grading.
+    black = displayBlackShelf(shaped);
+    if (!black && (!neutralContrast || !neutralVibrance)) {
         // Without a look, grade the original unclipped scene, not a shaper round trip.
         float3 linear = pc.lookEnabled != 0 ? shaperDecode(shaped) : exposed;
         float3 graded = gradeSceneAcesCg(linear, neutralContrast, neutralVibrance);
-        black = all(graded <= float3(0.0));
         shaped = shaperEncode(graded);
+        black = displayBlackShelf(shaped);
     }
     return lutTexCoord(shaped, pc.lutSize);
 }
@@ -241,12 +202,11 @@ void main(uint3 dispatchId : SV_DispatchThreadID, uint3 groupId : SV_GroupID,
     }
     bool black;
     float3 coords = displayCoordinates(exposedAcesCg, black);
-    float3 sdr = black ? float3(0.0)
-            : ditherSdr8Bit(displayGammaSdr(toneLut.SampleLevel(coords, 0.0).rgb), pix);
-    outputImage[pix] = float4(sdr, 1.0);
+    float3 sdr = displayGammaSdr(toneLut.SampleLevel(coords, 0.0).rgb, pc.gamma, black);
+    outputImage[pix] = float4(ditherSdr8Bit(sdr, pix), 1.0);
 
     if (pc.hdrEnabled != 0) {
-        float3 pq = displayGammaHdr(hdrToneLut.SampleLevel(coords, 0.0).rgb);
+        float3 pq = displayGammaHdr(hdrToneLut.SampleLevel(coords, 0.0).rgb, pc.gamma, pc.hdrPeakNits, black);
         hdrImage[pix] = float4(ditherPq10Bit(pq, pix), 1.0);
     }
 }

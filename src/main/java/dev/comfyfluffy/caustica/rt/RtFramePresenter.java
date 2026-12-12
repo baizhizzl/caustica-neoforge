@@ -9,8 +9,6 @@ import dev.comfyfluffy.caustica.rt.pipeline.RtDlssFg;
 
 import it.unimi.dsi.fastutil.longs.LongList;
 
-import net.minecraft.client.Minecraft;
-
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.KHRSwapchain;
 import org.lwjgl.vulkan.KHRSynchronization2;
@@ -23,6 +21,7 @@ import org.lwjgl.vulkan.VkMemoryBarrier2;
 import org.lwjgl.vulkan.VkPresentInfoKHR;
 import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkSemaphoreCreateInfo;
+import org.lwjgl.vulkan.VkSubmitInfo;
 
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
@@ -40,16 +39,14 @@ import java.nio.LongBuffer;
  * image(s) before MC presents the real one, giving display order generated-then-real.
  *
  * <p>The generated frame is {@link RtDlssFg}'s real DLSSG-interpolated output (via
- * {@link RtComposite#fgInterpolate}); when there's simply no captured RT frame this tick (menu/loading/
- * transition — routine) it falls back to duplicating the real frame for just that one frame (see
- * {@code interpFallbackDuplicate} in the present-rate log), but a genuine FG failure is fatal (see that
- * method's docs) rather than silently duplicating forever. Called from both present paths — the normal SDR
+ * {@link RtComposite#fgInterpolate}). Debug and missing-world frames skip generation; a failed
+ * interpolation still blits the real frame into the acquired image. Called from both present paths — the normal SDR
  * {@code blitFromTexture} TAIL, and (via {@code hdrBackbuffer=true}) explicitly from inside the HDR present
  * hook, since the HDR/PQ path cancels {@code blitFromTexture} at HEAD and never reaches the TAIL inject.
  * Gated by {@code caustica.rt.fg} (default off).
  */
 public final class RtFramePresenter {
-    public static final RtFramePresenter INSTANCE = new RtFramePresenter();
+    public static final RtFramePresenter INSTANCE = new RtFramePresenter(new RtFgBatch());
 
     private static final long ACQUIRE_TIMEOUT_NS = 5_000_000_000L;
 
@@ -59,11 +56,7 @@ public final class RtFramePresenter {
     private int acquireCursor;
     private boolean failed;
 
-    // Frames acquired + recorded this frame, awaiting present at present() HEAD (after MC's submit flush).
-    private int[] pendingImageIndex = new int[0];
-    private long[] pendingPresentSem = new long[0];
-    private long pendingSwapchain;
-    private int pendingCount;
+    private final RtFgBatch batch;
 
     // Present-rate diagnostics: real vs generated vkQueuePresentKHR calls per second, independent of MC's own
     // fps counter (which only counts rendered/simulated frames, not our extra presents).
@@ -73,13 +66,15 @@ public final class RtFramePresenter {
     private int interpOkInWindow;
     private int interpFallbackInWindow;
 
-    private RtFramePresenter() {
+    RtFramePresenter(RtFgBatch batch) {
+        this.batch = batch;
     }
 
     /** Whether FG extra-present should run this frame (enabled, available, in a world). */
     public boolean isActive() {
-        return !failed && RtDlssFg.enabled() && RtDlssFg.INSTANCE.isAvailable()
-                && RtDlssFg.INSTANCE.effectiveMultiFrameCount() > 0 && Minecraft.getInstance().level != null;
+        return !failed && !batch.needsRecovery() && RtDlssFg.enabled()
+                && RtComposite.INSTANCE.canGenerateFrame() && RtDlssFg.INSTANCE.isAvailable()
+                && RtDlssFg.INSTANCE.effectiveMultiFrameCount() > 0;
     }
 
     /** Re-arm extra-frame presentation after an explicit recovery action. */
@@ -87,18 +82,55 @@ public final class RtFramePresenter {
         failed = false;
     }
 
-    /** Drop any unpresented swapchain indices/semaphores before the swapchain is recreated or closed. */
+    public boolean needsSwapchainRecovery() {
+        return batch.needsRecovery();
+    }
+
+    /** Do not drop live ownership at configure/close HEAD. Retire the pool with its swapchain. */
     public void invalidateSwapchain() {
-        pendingCount = 0;
-        pendingSwapchain = 0L;
+        batch.finish();
+    }
+
+    /**
+     * Normally the encoder already owns every acquire wait. If registering the wait itself
+     * failed, drain that one signal once, on the same graphics/present queue, before the surface
+     * waits for the queue and destroys the old swapchain. No present signal exists for that image.
+     */
+    public void drainOrphanedAcquire(VkQueue graphics) {
+        long sem = batch.unconsumedAcquire();
+        if (sem == 0L) return;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkSubmitInfo wait = VkSubmitInfo.calloc(stack).sType$Default()
+                    .waitSemaphoreCount(1)
+                    .pWaitSemaphores(stack.longs(sem))
+                    .pWaitDstStageMask(stack.ints(VK10.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+            // Surface hooks run on the render thread. Also serialize with RT's private submissions
+            // and device-wide idle calls for as long as its device context exists.
+            RtContext ctx = RtContext.currentOrNull();
+            synchronized (ctx == null ? this : ctx.deviceQueueHostLock()) {
+                RtContext.check(VK10.vkQueueSubmit(graphics, wait, 0L), "vkQueueSubmit(FG acquire drain)");
+            }
+        }
+        batch.waitQueued();
+    }
+
+    /** Called only at destroySwapchain RETURN after the surface's queue-idle boundary. */
+    public void swapchainRetired(VulkanDevice device) {
+        if (!batch.needsRecovery()) return;
+        if (batch.unconsumedAcquire() != 0L) {
+            throw new IllegalStateException("Cannot retire FG pool before the acquire wait");
+        }
+        releasePool(device);
+        batch.retired();
+        RtDlssFg.INSTANCE.requestHistoryReset();
     }
 
     /**
      * Acquire {@code generatedCount} extra swapchain images and record a Y-flipped blit of {@code srcImage}
      * (the final rendered frame, GENERAL layout) into each, using Minecraft's command encoder {@code enc} so
      * the work rides MC's next {@code submit()}. The presents happen later in {@link #flushPendingPresents}.
-     * Blits DLSSG's real interpolated output per generated frame, or a duplicate of the real frame when RT
-     * isn't producing frames this tick or when the swapchain and source extents transiently differ mid-resize.
+     * Blits DLSSG's real interpolated output, or a duplicate of the real frame when the swapchain
+     * and source extents transiently differ mid-resize.
      * Each swapchain image is acquired before recording interpolation so that if DLSSG fails mid-batch, the
      * acquired image is still blitted from {@code srcImage} and presented cleanly without leaking swapchain
      * ownership or acquire semaphores.
@@ -110,9 +142,7 @@ public final class RtFramePresenter {
     public void prepareExtraFrames(VulkanCommandEncoder enc, VulkanDevice device, long swapchain,
             LongList swapchainImages, long[] presentSemaphores, int swapW, int swapH,
             long backbufferView, long srcImage, int srcW, int srcH, int generatedCount, boolean hdrBackbuffer) {
-        pendingCount = 0;
-        pendingSwapchain = 0L;
-        if (failed || swapchain == 0L || srcImage == 0L || generatedCount <= 0
+        if (failed || batch.needsRecovery() || swapchain == 0L || srcImage == 0L || generatedCount <= 0
                 || swapW <= 0 || swapH <= 0 || srcW <= 0 || srcH <= 0) {
             return;
         }
@@ -120,7 +150,8 @@ public final class RtFramePresenter {
             // Keep enough binary acquire semaphores across multi-frame-in-flight batches (up to 4x-6x MFG)
             // so the ring cursor cannot wrap onto a semaphore still pending on the graphics queue.
             int minSemaphores = Math.max(swapchainImages.size() + 1, generatedCount * 4 + 2);
-            ensureCapacity(device, minSemaphores, generatedCount);
+            if (!batch.begin(swapchain)) return;
+            ensureCapacity(device, minSemaphores);
             boolean extentsMatch = swapW == srcW && swapH == srcH;
             if (!extentsMatch) {
                 RtDlssFg.INSTANCE.requestHistoryReset();
@@ -133,10 +164,18 @@ public final class RtFramePresenter {
                 try (MemoryStack stack = MemoryStack.stackPush()) {
                     IntBuffer pIndex = stack.callocInt(1);
                     int r = KHRSwapchain.vkAcquireNextImageKHR(device.vkDevice(), swapchain, ACQUIRE_TIMEOUT_NS, acquireSem, 0L, pIndex);
-                    if (r != VK10.VK_SUCCESS && r != 1000001003 /* SUBOPTIMAL */) {
-                        return; // out-of-date/timeout: present what we have, let MC recover
+                    if (r != VK10.VK_SUCCESS && r != KHRSwapchain.VK_SUBOPTIMAL_KHR) {
+                        RtDlssFg.INSTANCE.requestHistoryReset();
+                        if (r != VK10.VK_TIMEOUT && r != VK10.VK_NOT_READY) {
+                            batch.quarantine();
+                            if (r != KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
+                                RtContext.check(r, "vkAcquireNextImageKHR(FG)");
+                            }
+                        }
+                        return; // the queued prefix still has valid present signals
                     }
                     imageIndex = pIndex.get(0);
+                    batch.acquired(imageIndex, acquireSem);
                 }
 
                 RtImage interp = null;
@@ -162,64 +201,56 @@ public final class RtFramePresenter {
 
                 long dstImage = swapchainImages.getLong(imageIndex);
                 long presentSem = presentSemaphores[imageIndex];
-                recordBlit(enc, blitSrc, dstImage, copyW, copyH, acquireSem, presentSem);
-
-                pendingSwapchain = swapchain;
-                pendingImageIndex[pendingCount] = imageIndex;
-                pendingPresentSem[pendingCount] = presentSem;
-                pendingCount++;
+                // Leave interpolation ahead of the swapchain wait. RenderPearl appends the wait
+                // as the final operation; once accepted it survives a discarded blit in MC's submit.
+                enc.waitSemaphore(acquireSem, 0L, KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR);
+                batch.waitQueued();
+                recordBlit(enc, blitSrc, dstImage, copyW, copyH, presentSem);
+                batch.queued(presentSem);
                 if (abortRemaining) {
                     break;
                 }
             }
         } catch (Throwable t) {
+            batch.quarantine();
             failed = true;
             CausticaMod.LOGGER.error("DLSS-FG present-record failed; frame generation disabled", t);
         }
     }
 
-    /**
-     * Present the frames acquired in {@link #prepareExtraFrames} (call at {@code present()} HEAD, after MC's
-     * {@code submit()} has flushed — so the present semaphores are signaled — and before MC presents the real
-     * frame, giving generated-then-real order). Any already-acquired images in {@code pendingCount} must still
-     * be presented even if {@code failed} latched mid-batch, as long as they belong to the live {@code swapchain}.
-     */
+    /** Flush only the fully queued prefix before MC presents the real frame. */
     public void flushPendingPresents(long swapchain, VkQueue presentQueue) {
         int presentedThisFrame = 0;
-        if (pendingCount != 0) {
-            if (swapchain == 0L || swapchain != pendingSwapchain || presentQueue == null) {
-                pendingCount = 0;
-                pendingSwapchain = 0L;
-            } else {
+        try {
+            if (presentQueue != null && batch.canPresent(swapchain)) {
                 try (MemoryStack stack = MemoryStack.stackPush()) {
-                    for (int i = 0; i < pendingCount; i++) {
+                    while (batch.canPresent(swapchain)) {
                         VkPresentInfoKHR present = VkPresentInfoKHR.calloc(stack).sType$Default();
-                        present.pWaitSemaphores(stack.longs(pendingPresentSem[i]));
+                        present.pWaitSemaphores(stack.longs(batch.signal()));
                         present.swapchainCount(1);
                         present.pSwapchains(stack.longs(swapchain));
-                        present.pImageIndices(stack.ints(pendingImageIndex[i]));
+                        present.pImageIndices(stack.ints(batch.image()));
                         int result = KHRSwapchain.vkQueuePresentKHR(presentQueue, present);
-                        if (result == VK10.VK_ERROR_DEVICE_LOST) {
-                            VulkanDiagnostics.reportDeviceLost(presentQueue.getDevice(),
-                                    "vkQueuePresentKHR(generated frame)");
-                            failed = true;
-                            break;
-                        }
                         if (result != VK10.VK_SUCCESS && result != KHRSwapchain.VK_SUBOPTIMAL_KHR) {
-                            CausticaMod.LOGGER.debug("DLSS-FG vkQueuePresentKHR returned {}; stopping extra presents",
-                                    result);
+                            if (result == VK10.VK_ERROR_DEVICE_LOST) {
+                                VulkanDiagnostics.reportDeviceLost(presentQueue.getDevice(),
+                                        "vkQueuePresentKHR(generated frame)");
+                                failed = true;
+                            }
+                            CausticaMod.LOGGER.warn("DLSS-FG present returned {}; retiring swapchain", result);
                             break;
                         }
+                        batch.presented();
                         presentedThisFrame++;
                     }
-                } catch (Throwable t) {
-                    failed = true;
-                    CausticaMod.LOGGER.error("DLSS-FG present failed; frame generation disabled", t);
-                } finally {
-                    pendingCount = 0;
-                    pendingSwapchain = 0L;
                 }
             }
+        } catch (Throwable t) {
+            failed = true;
+            batch.quarantine();
+            CausticaMod.LOGGER.error("DLSS-FG present failed; frame generation disabled", t);
+        } finally {
+            batch.finish();
         }
         if (RtDlssFg.enabled()) {
             logPresentRate(presentedThisFrame);
@@ -260,7 +291,7 @@ public final class RtFramePresenter {
     }
 
     private void recordBlit(VulkanCommandEncoder enc, long srcImage, long dstImage, int copyW, int copyH,
-            long acquireSem, long presentSem) {
+            long presentSem) {
         VkCommandBuffer cmd = enc.allocateAndBeginTransientCommandBuffer();
         try (MemoryStack stack = MemoryStack.stackPush()) {
             // Swapchain UNDEFINED -> TRANSFER_DST: srcStageMask chains with the acquireSem wait stage.
@@ -303,29 +334,17 @@ public final class RtFramePresenter {
         if (VK10.vkEndCommandBuffer(cmd) != VK10.VK_SUCCESS) {
             throw new IllegalStateException("vkEndCommandBuffer(fg blit) failed");
         }
-        // Register on MC's encoder (same order as MC's blitFromTexture): wait on the acquire, run the blit,
-        // signal the image's present semaphore. MC's once-per-frame submit() flushes this in one
-        // vkQueueSubmit, which is what actually signals presentSem (deferred-submit model).
-        enc.waitSemaphore(acquireSem, 0L, 65536L);
+        // Its acquire wait is already registered, even on the interpolation fallback path.
         enc.execute(cmd);
         enc.signalSemaphore(presentSem, 0L, 4096L);
     }
 
-    private void ensureCapacity(VulkanDevice device, int semaphoreCount, int generatedCount) {
-        if (pendingImageIndex.length < generatedCount) {
-            pendingImageIndex = new int[generatedCount];
-            pendingPresentSem = new long[generatedCount];
-        }
+    private void ensureCapacity(VulkanDevice device, int semaphoreCount) {
         if (acquireSemaphores.length >= semaphoreCount) {
             return;
         }
         if (acquireSemaphores.length > 0) {
-            RtContext ctx = RtContext.currentOrNull();
-            if (ctx != null) {
-                ctx.waitIdle();
-            } else {
-                VK10.vkDeviceWaitIdle(device.vkDevice());
-            }
+            RtContext.waitIdle(device.vkDevice());
         }
         long[] next = new long[semaphoreCount];
         int created = 0;
@@ -345,13 +364,22 @@ public final class RtFramePresenter {
             }
             throw t;
         }
-        destroy(device);
+        releasePool(device);
         acquireSemaphores = next;
         acquireCursor = 0;
     }
 
     /** Destroy the acquire-semaphore pool (device teardown). */
     public void destroy(VulkanDevice device) {
+        if (acquireSemaphores.length > 0) {
+            drainOrphanedAcquire(device.graphicsQueue().vkQueue());
+            RtContext.waitIdle(device.vkDevice());
+            releasePool(device);
+        }
+        batch.retired();
+    }
+
+    private void releasePool(VulkanDevice device) {
         for (long sem : acquireSemaphores) {
             if (sem != 0L) {
                 VK10.vkDestroySemaphore(device.vkDevice(), sem, null);
@@ -359,7 +387,5 @@ public final class RtFramePresenter {
         }
         acquireSemaphores = new long[0];
         acquireCursor = 0;
-        pendingCount = 0;
-        pendingSwapchain = 0L;
     }
 }

@@ -25,10 +25,27 @@ public float waterWaveLodWeight(float wavelength, float footprint) {
     return 1.0 - smoothstep(0.25, 0.5, cyclesPerPixel);
 }
 
+// Keep the integer anchor separate until the hit is reduced to a nearby 64-block cell.
+// Adding the full 0..4095 anchor to a fractional hit first would quantize the short waves.
+public struct WaterDomain {
+    public float2 cellPhase;
+    public float2 localPhase;
+};
+
+public WaterDomain waterDomainAt(float2 hitXZ, float2 anchor) {
+    float2 anchorCell = round(anchor / 64.0);
+    float2 local = hitXZ + (anchor - anchorCell * 64.0);
+    float2 cell = round(local / 64.0);
+    WaterDomain domain;
+    domain.cellPhase = (cell + anchorCell) / 64.0;
+    domain.localPhase = (local - cell * 64.0) / 4096.0;
+    return domain;
+}
+
 // One walk of the wave spectrum, shared by every consumer so the spectrum constants exist once. WITH_DT
 // is a generic so the derivative terms are compiled out entirely for callers that only want the
 // gradient — the trigonometry is shared, but the chain-rule work is not free.
-public void waterWaveSpectrum<let WITH_DT : int>(float2 p, float t, float footprint,
+public void waterWaveSpectrum<let WITH_DT : int>(WaterDomain p, float t, float footprint,
                                           out float2 grad, out float2 gradDt) {
     // RtComposite wraps X/Z every 4096 blocks and time every 3600 seconds.
     // Quantize each original wave vector to the nearest integer turns per tile;
@@ -52,15 +69,11 @@ public void waterWaveSpectrum<let WITH_DT : int>(float2 p, float t, float footpr
         1.84382487, 1.22921084, 0.81942716, 0.54622958, 0.36418290
     };
 
-    // Split the phase into an exact binary-fraction cell and a small residual.
-    // Reducing the cell BEFORE adding the residual keeps short ripples precise
-    // even far from zero or just before the clock wraps. Cell size is 1/64 of
-    // the tile and 1/16 of the hour; the fractional part is unchanged by a wrap.
-    float3 domain = float3(p, t);
-    float3 cellSize = float3(64.0, 64.0, 225.0);
-    float3 cell = round(domain / cellSize);
-    float3 cellPhase = cell * float3(1.0 / 64.0, 1.0 / 64.0, 1.0 / 16.0);
-    float3 localPhase = (domain - cell * cellSize) / float3(4096.0, 4096.0, 3600.0);
+    // Spatial cells are 1/64 of a tile; clock cells are 1/16 of an hour.
+    // Reduce these exact binary fractions before adding the small residual.
+    float clockCell = round(t / 225.0);
+    float3 cellPhase = float3(p.cellPhase, clockCell / 16.0);
+    float3 localPhase = float3(p.localPhase, (t - clockCell * 225.0) / 3600.0);
     grad = float2(0.0, 0.0);
     gradDt = float2(0.0, 0.0);
     for (int i = 0; i < WAVE_COUNT; i++) {
@@ -103,33 +116,38 @@ public void waterWaveSpectrum<let WITH_DT : int>(float2 p, float t, float footpr
     gradDt *= WATER_WAVE_STRENGTH;
 }
 
-public float2 waterWaveGrad(float2 p, float t, float footprint) {
+public float2 waterWaveGrad(WaterDomain p, float t, float footprint) {
     float2 grad, gradDt;
     waterWaveSpectrum<0>(p, t, footprint, grad, gradDt);
     return grad;
 }
 
-public float2 waterWaveGrad(float2 p, float t) {
+public float2 waterWaveGrad(WaterDomain p, float t) {
     return waterWaveGrad(p, t, 0.0);
 }
 
-// Evaluate the current gradient and linearly rewind it to the previous phase in one spectrum walk.
-// Frame deltas are bounded on the CPU, so this avoids a second set of trigonometric/exponential work
-// while remaining accurate over the sub-frame interval used by reflection reprojection.
-public void waterWaveGradTemporal(float2 p, float currentT, float previousT, float footprint,
-                           out float2 currentGrad, out float2 previousGrad) {
+// The caller supplies an adjacent, unwrapped previous phase (possibly negative
+// at the hour boundary). A local derivative suffices for short frame intervals,
+// but fast ripples can rotate through several radians during a long frame.
+public void waterWaveGradTemporal(WaterDomain p, float currentT, float previousT, float footprint,
+                                  out float2 currentGrad, out float2 previousGrad) {
+    float dt = currentT - previousT;
     float2 gradDt;
     waterWaveSpectrum<1>(p, currentT, footprint, currentGrad, gradDt);
-    previousGrad = currentGrad - (currentT - previousT) * gradDt;
+    if (dt > 0.020) {
+        previousGrad = waterWaveGrad(p, previousT, footprint);
+    } else {
+        previousGrad = currentGrad - dt * gradDt;
+    }
 }
 
 // Perturb a (near-)horizontal water surface normal by the wave field. Flowing side faces (|n.y| small)
-// keep their flat geometric normal. `worldXZ` must be a world-stable coordinate (rebased hit + the pushed
-// anchor) so the ripples stay pinned in the world. `nGeo` is already oriented toward the viewer, so the
+// keep their flat geometric normal. The domain uses the same world anchor as the caustic field.
+// `nGeo` is already oriented toward the viewer, so the
 // down-viewed underside (n.y < 0) takes the mirrored slope (-up).
-public float3 applyWaterWaves(float3 nGeo, float2 worldXZ, float t, float footprint) {
+public float3 applyWaterWaves(float3 nGeo, WaterDomain domain, float t, float footprint) {
     if (abs(nGeo.y) < 0.5) return nGeo;
-    float2 grad = waterWaveGrad(worldXZ, t, footprint);
+    float2 grad = waterWaveGrad(domain, t, footprint);
     float3 up = normalize(float3(-grad.x, 1.0, -grad.y));
     return nGeo.y >= 0.0 ? up : -up;
 }
@@ -198,16 +216,23 @@ public float3 waterCausticSpectral(float3 exitPos, float3 lightDir, float waterD
     float h = max(waterDist * lightDir.y, 0.05);
     float t = wp[0].waterParams.w;
     float3 inc = -lightDir;
-    float2 base = exitPos.xz + wp[0].waterAnchor.xy;
-    float2 baseX = base + float2(CAUSTIC_EPS, 0.0);
-    float2 baseZ = base + float2(0.0, CAUSTIC_EPS);
+    // The focus determinant is translation-invariant. Keep its finite-difference
+    // corners local and apply their offsets to the same reduced wave domain.
+    float2 base = float2(0.0);
+    float2 baseX = float2(CAUSTIC_EPS, 0.0);
+    float2 baseZ = float2(0.0, CAUSTIC_EPS);
+    WaterDomain w0 = waterDomainAt(exitPos.xz, wp[0].waterAnchor.xy);
+    WaterDomain wx = w0;
+    WaterDomain wz = w0;
+    wx.localPhase += baseX / 4096.0;
+    wz.localPhase += baseZ / 4096.0;
     // Wavelengths finer than the finite-difference step alias across [base, base + eps] anyway; combine
     // with the caller's ray-cone footprint so distant/deep receivers prune high-frequency chop octaves.
     float causticFootprint = max(CAUSTIC_EPS, footprint);
 
-    float2 g0 = waterWaveGrad(base, t, causticFootprint);
-    float2 gx = waterWaveGrad(baseX, t, causticFootprint);
-    float2 gz = waterWaveGrad(baseZ, t, causticFootprint);
+    float2 g0 = waterWaveGrad(w0, t, causticFootprint);
+    float2 gx = waterWaveGrad(wx, t, causticFootprint);
+    float2 gz = waterWaveGrad(wz, t, causticFootprint);
     float3 nw0 = normalize(float3(-g0.x, 1.0, -g0.y));
     float3 nwx = normalize(float3(-gx.x, 1.0, -gx.y));
     float3 nwz = normalize(float3(-gz.x, 1.0, -gz.y));

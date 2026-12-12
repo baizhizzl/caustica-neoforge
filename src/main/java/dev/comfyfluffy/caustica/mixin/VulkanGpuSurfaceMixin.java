@@ -2,6 +2,7 @@ package dev.comfyfluffy.caustica.mixin;
 
 import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
 import com.mojang.renderpearl.api.device.GpuSurface;
+import com.mojang.renderpearl.api.device.SurfaceException;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
@@ -74,6 +75,9 @@ public abstract class VulkanGpuSurfaceMixin {
 
 	@Shadow
 	private long swapchain;
+
+	@Shadow
+	private boolean swapchainSuboptimal;
 
 	@Shadow
 	@Final
@@ -152,6 +156,27 @@ public abstract class VulkanGpuSurfaceMixin {
 	private void caustica$invalidateSwapchainStateOnClose(CallbackInfo ci) {
 		caustica$invalidateSwapchainState();
 		caustica$releasePqPresenter();
+	}
+
+	// Configure may be deferred while the window is iconified. Never acquire from a quarantined
+	// chain even in that interval; Minecraft retries configuration at the next valid frame boundary.
+	@Inject(method = "acquireNextTexture", at = @At("HEAD"))
+	private void caustica$requireHealthySwapchain(CallbackInfo ci) throws SurfaceException {
+		if (RtFramePresenter.INSTANCE.needsSwapchainRecovery()) {
+			throw new SurfaceException("DLSS-FG batch requires swapchain recreation");
+		}
+	}
+
+	@Inject(method = "destroySwapchain", at = @At("HEAD"))
+	private void caustica$drainFgAcquire(CallbackInfo ci) {
+		RtFramePresenter.INSTANCE.drainOrphanedAcquire(this.presentQueue);
+	}
+
+	// VulkanGpuSurface uses its graphics queue for presentation, waits it idle, then destroys
+	// the swapchain and per-image present semaphores. Only now may we release our acquire pool.
+	@Inject(method = "destroySwapchain", at = @At("RETURN"))
+	private void caustica$retireFgPool(CallbackInfo ci) {
+		RtFramePresenter.INSTANCE.swapchainRetired(this.device);
 	}
 
 	@Unique
@@ -492,5 +517,9 @@ public abstract class VulkanGpuSurfaceMixin {
 	@Inject(method = "present", at = @At("HEAD"))
 	private void caustica$flushGeneratedPresents(CallbackInfo ci) {
 		RtFramePresenter.INSTANCE.flushPendingPresents(this.swapchain, this.presentQueue);
+		if (RtFramePresenter.INSTANCE.needsSwapchainRecovery()) {
+			// Present the real image normally, then ask Minecraft to configure before its next acquire.
+			this.swapchainSuboptimal = true;
+		}
 	}
 }

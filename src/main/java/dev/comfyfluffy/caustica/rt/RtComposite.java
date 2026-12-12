@@ -193,11 +193,7 @@ public final class RtComposite {
     private RtImage hdrDisplayImage;
     // Only a fresh HDR world can bypass the SDR target. A PQ surface still converts SDR-only frames.
     private boolean hdrWrittenThisFrame;
-    // Set true once this frame recorded the world trace that produced the guide buffers. Gates DLSS-FG so an
-    // interpolated frame never reprojects against guides left over from a frame that skipped RT.
-    private boolean rtRenderedThisFrame;
-    // Set true once recordFrame has populated the current rrOutput and exposure image; cleared on resize/destroy.
-    private boolean exrSourceReady;
+    private final RtFrameContinuity continuity = new RtFrameContinuity();
     // Captured before the first UI layer touches HDR, then retained through every generated frame.
     private RtImage fgHdrHudlessImage;
     private boolean fgHdrHudlessCaptured;
@@ -222,7 +218,6 @@ public final class RtComposite {
     private int fgInterpW = -1;
     private int fgInterpH = -1;
     private int fgInterpFormat = Integer.MIN_VALUE;
-    private boolean fgReset = true;
     private final Matrix4f fgClipToView = new Matrix4f();
     private final Matrix4f fgClipToPrev = new Matrix4f();
     private final Matrix4f fgPrevToClip = new Matrix4f();
@@ -266,8 +261,7 @@ public final class RtComposite {
     private float frameJitterX;
     private float frameJitterY;
     private boolean mvHasPrev;
-    private float previousWaterWaveTime;
-    private boolean waterWaveTimeValid;
+    private final RtWaveClock waterClock = new RtWaveClock();
     private long atlasSampler;
     private boolean failed;
     private boolean loggedActive;
@@ -354,7 +348,7 @@ public final class RtComposite {
         RtContext ctx = RtContext.currentOrNull();
         Minecraft mc = Minecraft.getInstance();
         if (!enabled() || failed || ctx == null || mc == null || mc.level == null
-                || !exrSourceReady || rrOutput == null || exposure.image() == null
+                || !continuity.canCapture(mc.level, frameCounter) || rrOutput == null || exposure.image() == null
                 || displayW <= 0 || displayH <= 0 || pendingGraphicsUse != null) {
             return null;
         }
@@ -523,8 +517,8 @@ public final class RtComposite {
      */
     public void onRenderStateInvalidated() {
         mvHasPrev = false;
-        waterWaveTimeValid = false;
-        fgReset = true;
+        waterClock.reset();
+        continuity.invalidate();
         resetExposureHistory();
         RtDlssRr.INSTANCE.requestHistoryReset();
         RtDlssFg.INSTANCE.requestHistoryReset();
@@ -572,7 +566,7 @@ public final class RtComposite {
         }
         RtFrameStats.FRAME.beginIfInactive();
         frameCaptured = false;
-        rtRenderedThisFrame = false;
+        continuity.beginFrame();
         hdrWrittenThisFrame = false;
         fgHdrHudlessCaptured = false;
         fgHdrUiReady = false;
@@ -609,7 +603,6 @@ public final class RtComposite {
         frameCounter++; // global frame serial used by remaining per-frame/entity rings and diagnostics
         VulkanDiagnostics.setInFlight("graphics-latest", "frame=" + frameCounter + " size=" + width + "x" + height);
         hdrWrittenThisFrame = false; // set true again below once this frame's HDR display image is written
-        rtRenderedThisFrame = false;
         if (failed) {
             return false;
         }
@@ -855,6 +848,7 @@ public final class RtComposite {
      */
     public void onResourceReloadStart() {
         reloadInProgress = true;
+        continuity.invalidate();
         materialBindingsReady = false;
         setCelestialUvAtlas(0L);
         RtEntities.INSTANCE.onResourceReload();
@@ -947,7 +941,7 @@ public final class RtComposite {
         debugPresentPipeline.invalidateOutputBindings();
         exposure.invalidateOutputBindings();
         if (hdrCompositePipeline != null) hdrCompositePipeline.invalidateOutputBindings();
-        exrSourceReady = false;
+        continuity.invalidate();
         if (displayImage != null) {
             displayImage.destroy();
             displayImage = null;
@@ -1020,7 +1014,7 @@ public final class RtComposite {
         rrOutput = ctx.createStorageImage(width, height, VK10.VK_FORMAT_R16G16B16A16_SFLOAT, "DLSS-RR output " + width + "x" + height);
 
         mvHasPrev = false; // recreated images -> first MV frame is zero
-        waterWaveTimeValid = false;
+        waterClock.reset();
         if (worldPipeline != null) {
             worldPipeline.setStorageImage(output.view);
             bindGuideImages();
@@ -1158,8 +1152,7 @@ public final class RtComposite {
             // every owner in this frame's manifest is protected through the final overlay consumer.
             RtEntities.INSTANCE.markGraphicsUse(frameEntities, graphicsUse);
             exposure.markStateReadbackUse(graphicsUse);
-            rtRenderedThisFrame = true;
-            exrSourceReady = true;
+            continuity.publish(Minecraft.getInstance().level, frameCounter, plan.debug());
         } finally {
             if (!executed) {
                 currentTlasHandle = 0L;
@@ -1209,15 +1202,8 @@ public final class RtComposite {
             wtg = ((wc >> 8) & 0xFF) / 255f;
             wtb = (wc & 0xFF) / 255f;
         }
-        float waterWaveTime = (float) (System.nanoTime() / 1.0e9 % 3600.0);
-        float waterWaveDelta = waterWaveTime - previousWaterWaveTime;
-        // A first frame, long pause, or one-hour phase wrap has no adjacent wave frame to reproject.
-        // Use the current phase so the reflection MV is neutral instead of manufacturing a huge jump.
-        float priorWaterWaveTime = waterWaveTimeValid
-                && waterWaveDelta >= 0f && waterWaveDelta <= 0.25f
-                ? previousWaterWaveTime : waterWaveTime;
-        previousWaterWaveTime = waterWaveTime;
-        waterWaveTimeValid = true;
+        float waterWaveTime = waterClock.advance(System.nanoTime());
+        float priorWaterWaveTime = waterClock.previousPhase();
         Float4 waterParams = linearAcesCgFromSrgb(wtr, wtg, wtb, waterWaveTime);
         // Wave-domain anchor: the terrain rebase origin reduced mod 4096 (kept small for shader
         // float precision). hitPos.xz (rebased) + anchor reconstructs a world-pinned coordinate, so the
@@ -1773,8 +1759,8 @@ public final class RtComposite {
             atlasSampler = 0L;
         }
         frameCaptured = false;
-        rtRenderedThisFrame = false;
-        exrSourceReady = false;
+        continuity.invalidate();
+        waterClock.reset();
         hdrWrittenThisFrame = false;
         pendingGraphicsUse = null;
         currentTlasHandle = 0L;
@@ -1887,7 +1873,7 @@ public final class RtComposite {
                         && fgHdrUiImage.width == src.width && fgHdrUiImage.height == src.height) {
                     // Resolve against the original world, rather than the background of only the last layer.
                     hdrCompositePipeline.setImages(1, src.view, fgHdrHudlessImage.view, fgHdrUiImage.view,
-                            RtGuiBlend.coverageView(), RtPqPresenter.sampler());
+                            RtGuiBlend.coverageView(), RtPqPresenter.sampler(), RtGuiBlend.coverageGeneration());
                     VulkanCommandEncoder.memoryBarrier(cmd, stack);
                     hdrCompositePipeline.dispatch(cmd, 1, src.width, src.height, CausticaConfig.Rt.Hdr.uiNits(), 5);
                     VulkanCommandEncoder.memoryBarrier(cmd, stack);
@@ -1929,6 +1915,7 @@ public final class RtComposite {
         if (fgHdrUiImage == null || fgHdrUiImage.width != width || fgHdrUiImage.height != height) {
             if (fgHdrUiImage != null) {
                 ctx.waitIdle();
+                hdrCompositePipeline.invalidateOutputBindings();
                 fgHdrUiImage.destroy();
                 fgHdrUiImage = null;
             }
@@ -1940,7 +1927,7 @@ public final class RtComposite {
         int slot = singlePass ? 2 : 0;
         int encodedMode = singlePass ? (mode.id() | RtHdrCompositePipeline.SINGLE_PASS_FLAG) : mode.id();
         hdrCompositePipeline.setImages(slot, hdrDisplayImage.view, overlayView, fgHdrUiImage.view,
-                overlayView, RtPqPresenter.sampler());
+                overlayView, RtPqPresenter.sampler(), RtUiOverlay.overlayGeneration());
         VulkanCommandEncoder.memoryBarrier(cmd, stack);
         hdrCompositePipeline.dispatch(cmd, slot, hdrDisplayImage.width, hdrDisplayImage.height,
                 CausticaConfig.Rt.Hdr.uiNits(), encodedMode);
@@ -1965,8 +1952,12 @@ public final class RtComposite {
                 dst.image, VK10.VK_IMAGE_LAYOUT_GENERAL, region, VK10.VK_FILTER_LINEAR);
     }
 
+    boolean canGenerateFrame() {
+        return !failed && continuity.canGenerate(Minecraft.getInstance().level, frameCounter);
+    }
+
     boolean needsFgUi() {
-        return rtRenderedThisFrame && RtFramePresenter.INSTANCE.isActive();
+        return RtFramePresenter.INSTANCE.isActive();
     }
 
     /** Preserve the SDR world before any ordinary or destination-dependent UI layer is composited. */
@@ -1987,6 +1978,7 @@ public final class RtComposite {
         if (fgHdrHudlessImage == null || fgHdrHudlessImage.width != src.width || fgHdrHudlessImage.height != src.height) {
             if (fgHdrHudlessImage != null) {
                 ctx.waitIdle();
+                if (hdrCompositePipeline != null) hdrCompositePipeline.invalidateOutputBindings();
                 fgHdrHudlessImage.destroy();
                 fgHdrHudlessImage = null;
             }
@@ -2029,8 +2021,8 @@ public final class RtComposite {
      */
     public RtImage fgInterpolate(VulkanCommandEncoder enc, long backbufferView, long backbufferImage,
             int swapW, int swapH, int index, int count, boolean hdrBackbuffer) {
-        if (failed || !rtRenderedThisFrame || gDepth == null || gMotion == null || !frameCaptured) {
-            fgReset = true;
+        if (!canGenerateFrame() || gDepth == null || gMotion == null || !frameCaptured) {
+            continuity.resetGeneration();
             return null;
         }
         RtContext ctx = RtContext.currentOrNull();
@@ -2098,18 +2090,16 @@ public final class RtComposite {
                 out.view, out.image, fmt,
                 swapW, swapH, renderW, renderH, count, index, fgJitterX, fgJitterY, fgMvScaleX, fgMvScaleY,
                 true /* depthInverted (reversed-Z) */, hdrBackbuffer /* colorBuffersHDR */,
-                true /* cameraMotionIncluded (in mvecs) */, fgReset,
+                true /* cameraMotionIncluded (in mvecs) */, continuity.resetNeeded(),
                 frameProjection, fgClipToView, fgClipToPrev, fgPrevToClip);
         if (VK10.vkEndCommandBuffer(cmd) != VK10.VK_SUCCESS) {
             throw new IllegalStateException("vkEndCommandBuffer(fg interpolate) failed");
-        }
-        if (index >= count) {
-            fgReset = false;
         }
         if (!ok) {
             throw new IllegalStateException("ngxshim_evaluate_dlssg failed (RtDlssFg.evaluate returned false)");
         }
         enc.execute(cmd);
+        if (index >= count) continuity.generatedBatch();
         return out;
     }
 
@@ -2119,7 +2109,7 @@ public final class RtComposite {
         }
         // Create the feature in its own submit + wait (not folded into MC's frame submit).
         ctx.submitSync(c -> RtDlssFg.INSTANCE.ensureFeature(c.address(), w, h, rw, rh, fmt));
-        fgReset = true; // fresh feature has no temporal history
+        continuity.resetGeneration(); // fresh feature has no temporal history
         return RtDlssFg.INSTANCE.featureReadyFor(w, h, rw, rh, fmt);
     }
 

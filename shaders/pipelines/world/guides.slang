@@ -218,7 +218,7 @@ public void resolveTransmissionGuide(float3 surfacePos, float3 transmittedDir,
                     / max(abs(dot(-direction, geometricNormal)), 0.2);
             interfaceNormal = clampWaterWaveNormal(
                     applyWaterWaves(geometricNormal,
-                            interfacePos.xz + wp[0].waterAnchor.xy,
+                            waterDomainAt(interfacePos.xz, wp[0].waterAnchor.xy),
                             wp[0].waterParams.w, waterFootprint),
                     geometricNormal, direction);
         }

@@ -22,6 +22,8 @@ final class RtEntityCaptureTest {
                 addQuad(capture, RtAccel.ENTITY_BUCKET_OPAQUE, 11);
                 float[] x = X.clone();
                 x[corner] = invalid;
+                capture.addDirectQuad(X, Y, Z, x, V, 0f, 0f, 1f, -1);
+                capture.addDirectQuad(X, Y, Z, U, x, 0f, 0f, 1f, -1);
                 capture.addDirectQuad(x, Y, Z, U, V, 0f, 0f, 1f, -1);
                 capture.addIndexedDirectQuad(X, x, Z, new int[]{3, 2, 1, 0}, U, V, 0f, 0f, 1f, -1);
                 for (int i = 0; i < 4; i++) {

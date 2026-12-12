@@ -90,12 +90,35 @@ export __extern_cpp uint testPqDither() {
     return abs(total / 256.0) < 0.00002 ? 0u : 8u;
 }
 
+export __extern_cpp uint testDisplayBlack(float look, float sdr, float pq500, float pq1000,
+                                          float pq2000, float pq4000) {
+    bool black = displayBlackShelf(float3(look));
+    if (!black || !(sdr > 0.0 && pq1000 > 0.0)) return 1u;
+    float pq[4] = { pq500, pq1000, pq2000, pq4000 };
+    const float gamma[4] = { 0.1, 0.5, 1.0, 5.0 };
+    for (int i = 0; i < 4; i++) {
+        float3 code = displayGammaSdr(float3(sdr), gamma[i], black);
+        if (any(ditherSdr8Bit(code, int2(i, 1)) != 0.0)) return 2u;
+        for (int j = 0; j < 4; j++) {
+            float3 hdr = displayGammaHdr(float3(pq[j]), gamma[i], float(500 << j), black);
+            if (any(ditherPq10Bit(hdr, int2(i, j)) != 0.0)) return 4u;
+        }
+    }
+    // An authored lift may be chromatic, even if two channels are still on the zero shelf.
+    bool lifted = displayBlackShelf(float3(0.0, 0.01, 0.0));
+    if (lifted || !rgbNear(displayGammaSdr(float3(0.25), 1.0, lifted), float3(0.25))) return 8u;
+    if (!rgbNear(displayGammaHdr(float3(0.125), 1.0, 1000.0, lifted), float3(0.125))) return 16u;
+    if (displayGammaSdr(float3(0.25), 0.5, lifted).x <= 0.25
+            || displayGammaHdr(float3(0.125), 0.5, 1000.0, lifted).x <= 0.125) return 32u;
+    return 0u;
+}
+
 export __extern_cpp uint testSdrDither() {
     float3 solid = float3(0.0, 81.0, 255.0);
     float total = 0.0;
     for (int i = 0; i < 1024; ++i) {
         int2 pos = int2(i % 32, i / 32);
-        if (any(ditherSdr8Bit(float3(2.1e-6), pos) != 0.0)) return 8u;
+        if (any(ditherSdr8Bit(float3(0.0), pos) != 0.0)) return 8u;
         if (any(round(ditherSdr8Bit(solid / 255.0, pos) * 255.0) != solid)) return 1u;
         float3 code = ditherSdr8Bit(float3(87.25 / 255.0), pos) * 255.0;
         if (any(code != code.xxx) || abs(code.x - 87.25) > 0.50001) return 2u;

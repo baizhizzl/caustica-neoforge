@@ -27,10 +27,10 @@ jobs:
 
     steps:
       - name: Checkout tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download bundled jar
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: caustica-bundled-jar
           path: dist
@@ -93,7 +93,15 @@ jobs:
           jar_path="dist/${{ steps.meta.outputs.jar_name }}"
           sums_path="dist/SHA256SUMS.txt"
 
-          if gh release view "${tag}" >/dev/null 2>&1; then
+          if [[ "${tag}" == *-rewrite.* ]]; then
+            notes=(--generate-notes)
+            if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
+              notes=(--notes-file dist/notes.md)
+            fi
+            gh release create "${tag}" "${jar_path}" "${sums_path}" \
+              --verify-tag --prerelease --latest=false \
+              --title "${title} (Preview)" "${notes[@]}"
+          elif gh release view "${tag}" >/dev/null 2>&1; then
             gh release upload "${tag}" "${jar_path}" "${sums_path}" --clobber
             if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
               gh release edit "${tag}" --title "${title}" --notes-file dist/notes.md --draft=false --latest

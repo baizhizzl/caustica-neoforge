@@ -106,6 +106,7 @@ abstract class CompileShaders extends DefaultTask {
 	@OutputDirectory abstract DirectoryProperty getOutDir()
 	@Input abstract Property<String> getSpirvVal()
 	@Input abstract Property<String> getSlangc()
+	@Input abstract Property<Boolean> getShaderDebug()
 
 	@Inject abstract ExecOperations getExecOps()
 
@@ -128,6 +129,8 @@ abstract class CompileShaders extends DefaultTask {
 			}
 		}
 		def rootDir = srcDir.get().asFile
+		// -g embeds source, compiler arguments and absolute file paths. Keep it opt-in.
+		def debugLevel = shaderDebug.get() ? "-g" : "-g0"
 		def commonDir = new File(rootDir, "common")
 		def worldDir = new File(rootDir, "pipelines/world")
 		def compileOneSlang = { File src, File spv, List<String> extra ->
@@ -140,10 +143,9 @@ abstract class CompileShaders extends DefaultTask {
 			}
 			includes = includes.findAll { it.isDirectory() }.unique { it.canonicalPath }
 			execOps.exec {
-				// Embed Slang source and line mappings in SPIR-V for RenderDoc/Nsight source debugging.
 				commandLine([slangc.get(), src.absolutePath, "-target", "spirv",
 						"-profile", "spirv_1_5", "-matrix-layout-column-major",
-						"-warnings-as-errors", "all", "-warnings-disable", "41012", "-g"]
+						"-warnings-as-errors", "all", "-warnings-disable", "41012", debugLevel]
 						+ includes.collectMany { ["-I", it.absolutePath] } + extra
 						+ ["-o", spv.absolutePath])
 			}
@@ -202,6 +204,12 @@ def compileShaders = tasks.register("compileShaders", CompileShaders) {
 	outDir = layout.buildDirectory.dir("generated/shaders/caustica/shaders")
 	spirvVal = resolveVulkanTool("spirv-val")
 	slangc = resolveVulkanTool("slangc")
+	shaderDebug = providers.gradleProperty("causticaShaderDebug").map { value ->
+		if (value != "true" && value != "false") {
+			throw new GradleException("causticaShaderDebug must be true or false")
+		}
+		value.toBoolean()
+	}.orElse(false)
 }
 
 def generateShaderRecords = tasks.register("generateShaderRecords", GenerateShaderRecords) {

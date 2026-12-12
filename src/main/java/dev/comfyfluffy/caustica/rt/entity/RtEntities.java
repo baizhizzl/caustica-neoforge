@@ -276,6 +276,8 @@ public final class RtEntities {
 
     /** Last frame's posed mesh for one entity: local vertex positions + its interpolated world anchor. */
     private static final class EntityPrev {
+        Entity owner;
+        long topology;
         float[] verts = new float[0];
         int size;
         double anchorX, anchorY, anchorZ;
@@ -323,6 +325,7 @@ public final class RtEntities {
         int[] texSlots;                          // distinct non-zero bindless albedo slots in geometry prims
         long[] texSlotGens;                      // RtEntityTextures generation for each slot at build time
         int bx, by, bz;                          // block position (drives the per-frame instance transform)
+        long topology;
         long meshHash;                           // hash of the captured mesh — rebuild only when it changes
         long lastSeen;                           // last frame this BE was in the scan window — for eviction
         float[] prevVerts;                       // block-local verts at this build, for the per-vertex MV diff
@@ -767,7 +770,7 @@ public final class RtEntities {
                 relX = (float) (ix - rbx);
                 relY = (float) (iy - rby);
                 relZ = (float) (iz - rbz);
-                if (!EntityTransforms.finitePosition(relX, relY, relZ)) continue;
+                if (!EntityGeometryChecks.finite(relX, relY, relZ)) continue;
                 // extractEntity already ran EntityRenderer.extractNameTags (shouldShowName, crosshair-look,
                 // distance cutoff, the attachment point) as a normal part of building the render state — no
                 // need to reimplement any of that here, just read the result. Name tags billboard to face
@@ -823,7 +826,7 @@ public final class RtEntities {
                 resetPoseStack(entityPoseStack);
             }
             if (capture.isEmpty()) {
-                continue; // non-model entity (arrow/etc.) — no body geometry captured
+                continue;
             }
             if (glow && !firstPersonSelf) {
                 // Vanilla never draws the local player's own body in first person (no model to outline —
@@ -838,14 +841,19 @@ public final class RtEntities {
             }
             // Motion vs last frame's posed mesh. New/topology-changed entities get one frame of camera-only
             // MV; rigid translation is packed into the table, deformation gets a disp buffer.
+            long topology = capturedTopology();
+            boolean continuous = prev != null && prev.owner == entity && prev.topology == topology;
             Motion motion;
             long motionStart = RtFrameStats.FRAME.startStage();
             try {
-                motion = uploadVertexMotion(ctx, build, capture.verts, prev, ix, iy, iz);
+                motion = uploadVertexMotion(ctx, build, capture.verts, continuous ? prev : null, ix, iy, iz);
             } finally {
                 RtFrameStats.FRAME.endStage("entity.capture.motion", motionStart);
             }
-            curVerts.put(id, storeEntityPrev(prev, capture.verts, ix, iy, iz));
+            EntityPrev history = storeEntityPrev(prev, capture.verts, ix, iy, iz);
+            history.owner = entity;
+            history.topology = topology;
+            curVerts.put(id, history);
             // The frame slot must be retired before its matrix pool can be touched, even for a
             // first-frame mesh with no motion upload. Every non-empty capture emits an instance.
             beginBuildIfNeeded(ctx, build);
@@ -854,13 +862,13 @@ public final class RtEntities {
             boolean reused;
             long reuseStart = RtFrameStats.FRAME.startStage();
             try {
-                reused = appendRigidReuse(ctx, build, motion, id, mask, relX, relY, relZ);
+                reused = appendRigidReuse(ctx, build, motion, id, mask, relX, relY, relZ, topology);
             } finally {
                 RtFrameStats.FRAME.endStage("entity.capture.rigidReuse", reuseStart);
             }
             if (!reused) {
                 appendCapture(ctx, build, motion, id, ENTITY_BIT, mask,
-                        build.lists.transforms.translation(relX, relY, relZ));
+                        build.lists.transforms.translation(relX, relY, relZ), topology);
             }
             build.logicalCount++;
             RtFrameStats.FRAME.count("entitiesCaptured", 1);
@@ -1073,10 +1081,10 @@ public final class RtEntities {
                     }
                     particleCenter(vertBefore, vertAfter, particleCenterScratch);
                     // pointInFrustum wants the world position: rebased center + rebase origin (in double).
-                    if (!EntityTransforms.finitePosition(particleCenterScratch[0], particleCenterScratch[1], particleCenterScratch[2])
+                    if (!EntityGeometryChecks.finite(particleCenterScratch[0], particleCenterScratch[1], particleCenterScratch[2])
                             || !frustum.pointInFrustum((double) particleCenterScratch[0] + rbx,
-                                    (double) particleCenterScratch[1] + rby,
-                                    (double) particleCenterScratch[2] + rbz)) {
+                            (double) particleCenterScratch[1] + rby,
+                            (double) particleCenterScratch[2] + rbz)) {
                         capture.verts.size(vb); // off-screen → truncate this particle back out (clean quad boundary)
                         capture.idx.size(ib);
                         capture.uvList.size(ub);
@@ -1128,6 +1136,8 @@ public final class RtEntities {
             v[i + 1] -= cy;
             v[i + 2] -= cz;
         }
+        if (!EntityGeometryChecks.finite(cx, cy, cz) || !EntityGeometryChecks.finite(hx, hy, hz)
+                || !EntityGeometryChecks.positions(v, 0, vertFloats)) return;
         long dispAddr = uploadDisp(ctx, build, particleDisp);
         appendParticleCapture(ctx, build, new Motion(dispAddr, 0f, 0f, 0f), cx, cy, cz, hx, hy, hz);
     }
@@ -1255,6 +1265,13 @@ public final class RtEntities {
         BlockEntity be = candidate.be;
         long key = candidate.posKey;
         BeEntry entry = beCache.get(key);
+        // A position can be recycled between frames. Even with no build budget, never display
+        // its previous occupant, extend that entry's lifetime or use its vertices as history.
+        if (entry != null && !EntityGeometryChecks.sameBlock(entry.beRef, be, entry.blockState, be.getBlockState())) {
+            beCache.remove(key);
+            retireBe(ctx, entry);
+            entry = null;
+        }
         if (canSkipBlockEntityExtract(entry, be)) {
             entry.lastSeen = now;
             candidate.preparedEntry = entry;
@@ -1281,6 +1298,7 @@ public final class RtEntities {
         if (capture.isEmpty()) {
             return false;
         }
+        boolean continuous = entry != null && entry.lastSeen == now - 1;
         if (entry != null) {
             entry.lastSeen = now;
         }
@@ -1289,12 +1307,13 @@ public final class RtEntities {
         long dispAddr = 0L; // static unless the mesh changed this frame (chest lid / spawner animation)
         if (entry == null || !texturesValid || entry.meshHash != hash) {
             // Geometry or referenced texture slots changed (or new BE) → rebuild within this frame's budget.
-            if (beBuildsThisFrame >= beBuildsPerFrame()) {
-                if (entry == null) {
-                    return false;
-                }
-                if (!texturesValid) {
-                    // Never emit a cached BE referencing a closed or recycled bindless texture slot.
+            // Do not hash rejected cold entries: there is no prior mesh to compare them with.
+            boolean overBudget = beBuildsThisFrame >= beBuildsPerFrame();
+            if (overBudget && entry == null) return false;
+            long topology = capturedTopology();
+            if (overBudget) {
+                if (!texturesValid || entry.topology != topology) {
+                    // Never reuse a closed/recycled texture slot or another mesh layout.
                     retireBe(ctx, entry);
                     beCache.remove(key);
                     return false;
@@ -1303,13 +1322,14 @@ public final class RtEntities {
                 candidate.preparedDispAddr = 0L;
                 return true;
             }
-            // Per-vertex MV from the previous build's block-local mesh (same vertex count ⇒ pairable).
-            // The BE itself doesn't move, so the world displacement is the pure local delta.
-            if (entry != null && entry.prevVerts != null && entry.prevVerts.length == capture.verts.size()) {
+            // Pair only consecutive frames of the same object, state, vertex layout and texture generation.
+            if (continuous && texturesValid && entry.topology == topology && entry.prevVerts != null
+                    && entry.prevVerts.length == capture.verts.size()) {
                 dispAddr = uploadDeformation(ctx, build, capture.verts.elements(), entry.prevVerts,
                         capture.verts.size() / 3, 0f, 0f, 0f);
             }
             BeEntry rebuilt = buildBe(ctx, build, be, hash);
+            rebuilt.topology = topology;
             rebuilt.lastSeen = now;
             if (entry != null) {
                 retireBe(ctx, entry);
@@ -1378,8 +1398,7 @@ public final class RtEntities {
     }
 
     private static boolean canSkipBlockEntityExtract(BeEntry entry, BlockEntity be) {
-        if (entry == null || !entry.staticEligible || entry.beRef != be || entry.blockState != be.getBlockState()
-                || !areBeTexturesValid(entry)) {
+        if (entry == null || !entry.staticEligible || !areBeTexturesValid(entry)) {
             return false;
         }
         Class<?> cls = be.getClass();
@@ -1598,7 +1617,7 @@ public final class RtEntities {
      * pose is non-rigid (animation), or the shading data changed under identical topology.
      */
     private boolean appendRigidReuse(RtContext ctx, FrameBuild build, Motion motion, int entityId, int mask,
-                                     float placeX, float placeY, float placeZ) {
+                                     float placeX, float placeY, float placeZ, long topology) {
         EntityAccel ea = entityAccels.get(entityId);
         if (ea == null || ea.refAccel == null
                 || ea.refVertCount != capture.verts.size() / 3 || ea.refIdxCount != capture.idx.size()) {
@@ -1636,7 +1655,7 @@ public final class RtEntities {
         // item frame content swap that kept counts). Compare the rotation-invariant shading hash.
         long shadeStart = RtFrameStats.FRAME.startStage();
         try {
-            if (shadeHash() != ea.refShadeHash) {
+            if (shadeHash(topology) != ea.refShadeHash) {
                 return false;
             }
         } finally {
@@ -1670,28 +1689,29 @@ public final class RtEntities {
         return true;
     }
 
+    private long capturedTopology() {
+        long h = EntityGeometryChecks.topology(capture.idx.elements(), capture.idx.size(),
+                capture.uvList.elements(), capture.uvList.size());
+        int[] buckets = capture.alphaBuckets.elements();
+        for (int i = 0; i < capture.alphaBuckets.size(); i++) {
+            h = (h ^ (buckets[i] & 0xffffffffL)) * 1099511628211L;
+        }
+        return h;
+    }
+
     /**
      * FNV-1a over the capture's shading data that must match for AS reuse: UVs plus each prim record's
      * emission/tint/material lanes. Prim NORMALS are deliberately excluded — they rotate with the pose,
      * and the hit shader re-rotates the cached ones via the instance transform.
      */
-    private long shadeHash() {
-        long h = 1469598103934665603L;
-        float[] uv = capture.uvList.elements();
-        int un = capture.uvList.size();
-        for (int i = 0; i < un; i++) {
-            h = (h ^ (Float.floatToRawIntBits(uv[i]) & 0xffffffffL)) * 1099511628211L;
-        }
+    private long shadeHash(long topology) {
+        long h = topology;
         float[] pr = capture.prim.elements();
         int pn = capture.prim.size();
         for (int base = 0; base < pn; base += 12) {
             for (int k = 3; k < 12; k++) { // skip normal.xyz (0..2); keep emission(3), tint(4..7), mat(8..11)
                 h = (h ^ (Float.floatToRawIntBits(pr[base + k]) & 0xffffffffL)) * 1099511628211L;
             }
-        }
-        int[] buckets = capture.alphaBuckets.elements();
-        for (int i = 0; i < capture.alphaBuckets.size(); i++) {
-            h = (h ^ (buckets[i] & 0xffffffffL)) * 1099511628211L;
         }
         return h;
     }
@@ -1702,10 +1722,10 @@ public final class RtEntities {
      * → transient one-shot full BUILD. Used by the animated-entity pass; block entities use {@link #buildBe}.
      */
     private void appendCapture(RtContext ctx, FrameBuild build, Motion motion, int entityId, int instanceBit, int mask,
-                               float[] instanceTransform) {
+                               float[] instanceTransform, long topology) {
         beginBuildIfNeeded(ctx, build);
         if (entityId >= 0) {
-            appendPackedEntity(ctx, build, motion, entityId, instanceBit, mask, instanceTransform);
+            appendPackedEntity(ctx, build, motion, entityId, instanceBit, mask, instanceTransform, topology);
             return;
         }
         int asInput = org.lwjgl.vulkan.KHRAccelerationStructure.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
@@ -1749,7 +1769,7 @@ public final class RtEntities {
 
     /** Pack one changed entity's four logical geometry regions into its retired ring slot's backing. */
     private void appendPackedEntity(RtContext ctx, FrameBuild build, Motion motion, int entityId,
-                                    int instanceBit, int mask, float[] instanceTransform) {
+                                    int instanceBit, int mask, float[] instanceTransform, long topology) {
         int asInput = org.lwjgl.vulkan.KHRAccelerationStructure.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
         int storage = org.lwjgl.vulkan.VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         int vertCount = capture.verts.size() / 3;
@@ -1837,7 +1857,7 @@ public final class RtEntities {
         System.arraycopy(capture.verts.elements(), 0, ea.refVerts, 0, size);
         ea.refVertCount = vertCount;
         ea.refIdxCount = idxCount;
-        ea.refShadeHash = shadeHash();
+        ea.refShadeHash = shadeHash(topology);
         build.count++;
     }
 

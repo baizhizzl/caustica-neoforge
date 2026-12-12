@@ -10,7 +10,9 @@ sourceSets.main.java {
     include("dev/comfyfluffy/caustica/rt/pipeline/RtHistogramSampling.java")
     include("dev/comfyfluffy/caustica/rt/terrain/RtTerrainWindow.java")
     include("dev/comfyfluffy/caustica/rt/terrain/RtEditBatch.java")
+    include("dev/comfyfluffy/caustica/rt/terrain/RtBuildQueue.java")
     include("dev/comfyfluffy/caustica/rt/entity/EntityTransforms.java")
+    include("dev/comfyfluffy/caustica/rt/entity/EntityGeometryChecks.java")
     include("dev/comfyfluffy/caustica/rt/entity/BlockEntityOrder.java")
 }
 dependencies {

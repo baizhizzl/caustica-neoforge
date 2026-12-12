@@ -76,4 +76,18 @@ class BlockEntityOrderTest {
         for (int i = 0; i < 64; i++) assertNotNull(order.poll());
         assertTrue(comparisons[0] < input.size() * 3);
     }
+
+    @Test
+    void orderedScanUsesNaturalRunInsteadOfHeapifying() {
+        var input = new ArrayList<Candidate>();
+        for (int i = 0; i < 4096; i++) input.add(new Candidate(i, i));
+        int[] comparisons = {0};
+        var order = new BlockEntityOrder<>(input, (a, b) -> {
+            comparisons[0]++;
+            return ORDER.compare(a, b);
+        });
+        order.begin(1024);
+        for (int i = 0; i < 1024; i++) assertEquals(i, order.poll().key());
+        assertTrue(comparisons[0] <= 4096 + 32);
+    }
 }

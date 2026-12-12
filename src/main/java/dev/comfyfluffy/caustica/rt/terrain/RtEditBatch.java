@@ -3,42 +3,70 @@ package dev.comfyfluffy.caustica.rt.terrain;
 import java.util.Arrays;
 
 /**
- * FIFO of section bounds. Producers only publish six ints under the terrain lock, never a
- * potentially large cuboid of keys. Ownership swaps at drain; expansion runs on the render thread.
- * Preserve edit order: even a one-section edit may cancel a previously formed atomic group.
+ * Producers append six section bounds under the terrain lock. The consumer clips each event
+ * to a single snapshot window, then walks it in bounded slices, preserving FIFO across slices.
+ * Empty/outside events cost one unit as well, so a long list of misses cannot stall a tick.
  */
 final class RtEditBatch {
     @FunctionalInterface
-    interface Consumer {
-        void accept(int x0, int y0, int z0, int x1, int y1, int z1);
+    interface Visitor {
+        void section(int x, int y, int z, boolean first, boolean last);
     }
 
     private static final int STRIDE = 6;
     private int[] bounds = new int[16 * STRIDE];
     private int end;
+    private int read;
+    private boolean partial;
+    private int x, y, z, startY, startZ, endX, endY, endZ;
 
     void add(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
         if (end == bounds.length) bounds = Arrays.copyOf(bounds, bounds.length * 2);
-        bounds[end++] = (minX - 1) >> 4;
-        bounds[end++] = (minY - 1) >> 4;
-        bounds[end++] = (minZ - 1) >> 4;
-        bounds[end++] = (maxX + 1) >> 4;
-        bounds[end++] = (maxY + 1) >> 4;
-        bounds[end++] = (maxZ + 1) >> 4;
+        bounds[end++] = (int) (((long) minX - 1) >> 4);
+        bounds[end++] = (int) (((long) minY - 1) >> 4);
+        bounds[end++] = (int) (((long) minZ - 1) >> 4);
+        bounds[end++] = (int) (((long) maxX + 1) >> 4);
+        bounds[end++] = (int) (((long) maxY + 1) >> 4);
+        bounds[end++] = (int) (((long) maxZ + 1) >> 4);
     }
 
-    void drain(Consumer consumer) {
-        try {
-            for (int i = 0; i < end; i += STRIDE) {
-                consumer.accept(bounds[i], bounds[i + 1], bounds[i + 2],
-                        bounds[i + 3], bounds[i + 4], bounds[i + 5]);
+    boolean pending() {
+        return read < end;
+    }
+
+    void drain(int budget, int minX, int minY, int minZ, int maxX, int maxY, int maxZ, Visitor visitor) {
+        while (budget-- > 0 && pending()) {
+            if (!partial) {
+                x = Math.max(bounds[read], minX);
+                y = startY = Math.max(bounds[read + 1], minY);
+                z = startZ = Math.max(bounds[read + 2], minZ);
+                endX = Math.min(bounds[read + 3], maxX);
+                endY = Math.min(bounds[read + 4], maxY);
+                endZ = Math.min(bounds[read + 5], maxZ);
+                if (x > endX || y > endY || z > endZ) {
+                    read += STRIDE;
+                    continue;
+                }
             }
-        } finally {
-            clear();
+            boolean last = x == endX && y == endY && z == endZ;
+            visitor.section(x, y, z, !partial, last);
+            partial = !last;
+            if (last) {
+                read += STRIDE;
+            } else if (++z > endZ) {
+                z = startZ;
+                if (++y > endY) {
+                    y = startY;
+                    x++;
+                }
+            }
         }
+        if (!pending()) clear();
     }
 
     void clear() {
-        end = 0;
+        end = read = 0;
+        partial = false;
+        if (bounds.length > 8192 * STRIDE) bounds = new int[16 * STRIDE];
     }
 }

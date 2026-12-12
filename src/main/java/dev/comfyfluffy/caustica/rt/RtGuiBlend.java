@@ -75,6 +75,7 @@ public final class RtGuiBlend {
     private static TextureTarget sdrHudless;
     private static TextureTarget resolvedSdrUi;
     private static TextureTarget uiCoverage;
+    private static long coverageGeneration;
     private static boolean segmented;
     private static boolean hudlessReady;
     private static boolean resolvedReady;
@@ -116,7 +117,10 @@ public final class RtGuiBlend {
         if (segmented) return;
         segmented = true;
         if (!captureCoverage) return;
-        uiCoverage = sized(uiCoverage, "FG GUI coverage", overlay.width, overlay.height);
+        if (uiCoverage == null || uiCoverage.width != overlay.width || uiCoverage.height != overlay.height) {
+            uiCoverage = sized(uiCoverage, "FG GUI coverage", overlay.width, overlay.height);
+            coverageGeneration++;
+        }
         RenderSystem.getDevice().createCommandEncoder().clearColorTexture(uiCoverage.getColorTexture(),
                 new org.joml.Vector4f());
         coverageStarted = true;
@@ -147,6 +151,10 @@ public final class RtGuiBlend {
             bind(pass, "InSampler", layer.getColorTextureView());
             pass.draw(3, 1, 0, 0);
         }
+    }
+
+    static long coverageGeneration() {
+        return coverageGeneration;
     }
 
     static long coverageView() {

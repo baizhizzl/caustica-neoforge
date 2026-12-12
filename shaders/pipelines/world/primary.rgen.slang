@@ -146,9 +146,11 @@ public PathSegment tracePrimary(PathSegment seg,
         if (isWater && waterWaves) {
             float4 wAnchor = wp[0].waterAnchor;
             float waveTime = wp[0].waterParams.w;
-            float2 waterDomain = hitPos.xz + wAnchor.xy;
+            WaterDomain waterDomain = waterDomainAt(hitPos.xz, wAnchor.xy);
             float waterFootprint = rayConeWidth / max(abs(dot(-rd, geometricNormal)), 0.2);
-            if (bounce == 0 && abs(geometricNormal.y) >= 0.5) {
+            // Only the primary specular motion guide consumes a previous wave normal.
+            bool needPreviousWave = (wp[0].flags & WORLD_FLAG_SPEC_GUIDES) != 0u && wAnchor.z != waveTime;
+            if (needPreviousWave && bounce == 0 && abs(geometricNormal.y) >= 0.5) {
                 float2 currentGrad;
                 float2 previousGrad;
                 waterWaveGradTemporal(waterDomain, waveTime,
@@ -164,6 +166,7 @@ public PathSegment tracePrimary(PathSegment seg,
                 n = clampWaterWaveNormal(
                         applyWaterWaves(geometricNormal, waterDomain, waveTime, waterFootprint),
                         geometricNormal, rd);
+                previousNormal = n;
             }
         }
 

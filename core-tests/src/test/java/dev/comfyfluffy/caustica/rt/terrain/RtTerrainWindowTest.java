@@ -76,14 +76,40 @@ final class RtTerrainWindowTest {
     }
 
     @Test
-    void oneStepTouchesOnlyTheEnteringStripAndRim() {
+    void sustainedSlidesRotateOverlapProbesWithoutDuplicatesOrFourthStepSpike() {
         var state = new State();
         var window = new RtTerrainWindow(state);
         window.sync((x, z) -> true, 0, 0, 32, -4, 19);
-        int[] probes = {0};
-        window.sync((x, z) -> { probes[0]++; return true; }, 1, 0, 32, -4, 19);
-        assertEquals(65, probes[0]);
-        assertEquals(67, state.rim.size());
-        assertEquals(65 * 65, state.present.size());
+        for (int step = 1; step <= 12; step++) {
+            var probes = new HashSet<Column>();
+            state.rim.clear();
+            window.sync((x, z) -> {
+                assertTrue(probes.add(new Column(x, z)), "double query on a single slide");
+                return true;
+            }, step, 0, 32, -4, 19);
+            assertEquals(65 + 16 * 65, probes.size());
+            assertEquals(67, state.rim.size());
+            assertEquals(65 * 65, state.present.size());
+        }
+    }
+
+    @Test
+    void clipsEditsToSnapshotHaloAndPollsAcrossDirectionReversals() {
+        var state = new State();
+        var window = new RtTerrainWindow(state);
+        window.sync((x, z) -> false, -1, 2, 1, 0, 0);
+        var edits = new RtEditBatch();
+        edits.add(-500, -500, -500, 500, 500, 500);
+        int[] count = {0};
+        window.drainEdits(edits, 1000, (x,y,z,a,b) -> {
+            assertTrue(x >= -3 && x <= 1 && z >= 0 && z <= 4 && y >= -1 && y <= 1);
+            count[0]++;
+        });
+        assertEquals(5 * 5 * 3, count[0]);
+        for (int cx : new int[]{0, -1, 0, -1}) {
+            state.rim.clear();
+            window.sync((x,z) -> true, cx, 2, 1, 0, 0);
+        }
+        assertEquals(square(-1, 2, 1), state.present);
     }
 }

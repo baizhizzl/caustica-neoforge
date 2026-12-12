@@ -26,7 +26,8 @@ final class BlockEntityOrder<T> {
         // a small budget. Prefer TimSort next frame until the consumed prefix shrinks again.
         int previousReads = scanSize - remaining;
         scanSize = remaining = candidates.size();
-        heap = scanSize >= 256 && Math.max(previousReads, budget) <= scanSize / 4;
+        heap = scanSize >= 256 && Math.max(previousReads, budget) <= scanSize / 4
+                && !longNaturalRun();
         if (heap) {
             for (int i = remaining / 2 - 1; i >= 0; i--) {
                 siftDown(i, candidates.get(i));
@@ -34,6 +35,15 @@ final class BlockEntityOrder<T> {
         } else if (remaining > 1) {
             candidates.sort(order);
         }
+    }
+
+    /** TimSort already consumes ordered runs in linear time. Stop probing at the first reversal. */
+    private boolean longNaturalRun() {
+        boolean descending = order.compare(candidates.get(0), candidates.get(1)) > 0;
+        for (int i = 2; i < 32; i++) {
+            if ((order.compare(candidates.get(i - 1), candidates.get(i)) > 0) != descending) return false;
+        }
+        return true;
     }
 
     /** Null when exhausted. The caller must not modify the list between begin and the last poll. */
