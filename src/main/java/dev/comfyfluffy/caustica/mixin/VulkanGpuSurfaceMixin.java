@@ -14,6 +14,7 @@ import dev.comfyfluffy.caustica.rt.RtComposite;
 import dev.comfyfluffy.caustica.rt.RtDeviceBringup;
 import dev.comfyfluffy.caustica.rt.RtFramePresenter;
 import dev.comfyfluffy.caustica.rt.RtHdr;
+import dev.comfyfluffy.caustica.rt.RtPqPresenter;
 import dev.comfyfluffy.caustica.rt.RtReflex;
 import it.unimi.dsi.fastutil.longs.LongList;
 import org.lwjgl.system.MemoryStack;
@@ -117,6 +118,9 @@ public abstract class VulkanGpuSurfaceMixin {
 	@Unique
 	private boolean caustica$pqForcedFallback;
 
+	@Unique
+	private RtPqPresenter caustica$pqPresenter;
+
 	@Inject(method = "<init>(Lcom/mojang/renderpearl/backend/vulkan/VulkanDevice;J)V", at = @At("TAIL"))
 	private void caustica$logHdrCapabilities(VulkanDevice device, long windowHandle, CallbackInfo ci) {
 		try {
@@ -147,6 +151,15 @@ public abstract class VulkanGpuSurfaceMixin {
 	@Inject(method = "close", at = @At("HEAD"))
 	private void caustica$invalidateSwapchainStateOnClose(CallbackInfo ci) {
 		caustica$invalidateSwapchainState();
+		caustica$releasePqPresenter();
+	}
+
+	@Unique
+	private void caustica$releasePqPresenter() {
+		if (this.caustica$pqPresenter != null) {
+			this.caustica$pqPresenter.close();
+			this.caustica$pqPresenter = null;
+		}
 	}
 
 	@Unique
@@ -306,6 +319,7 @@ public abstract class VulkanGpuSurfaceMixin {
 	@Inject(method = "configure", at = @At("TAIL"))
 	private void caustica$applySwapchainExtensionState(GpuSurface.Configuration config, CallbackInfo ci) {
 		boolean pqActive = this.swapchain != 0L && this.caustica$colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+		if (!pqActive) caustica$releasePqPresenter();
 		CausticaConfig.Rt.Hdr.setSwapchainPqActive(pqActive);
 		CausticaConfig.Rt.Hdr.setSwapchainPqForcedFallback(pqActive && this.caustica$pqForcedFallback);
 		caustica$applyHdrMetadataIfNeeded();
@@ -378,30 +392,28 @@ public abstract class VulkanGpuSurfaceMixin {
 		// The mastering peak is a live option and selects a different baked ACES output LUT without forcing
 		// swapchain recreation. Refresh the metadata once when that selected LUT changes.
 		caustica$applyHdrMetadataIfNeeded();
-		if (this.currentImageIndex < 0) {
-			return;
-		}
+		if (this.currentImageIndex < 0) return;
 		RtComposite rt = RtComposite.INSTANCE;
+		RtHdr.PresentPath path = rt.presentPath();
+		if (path == RtHdr.PresentPath.NATIVE_SDR) return;
+		VulkanCommandEncoder enc = (VulkanCommandEncoder) commandEncoder;
 		long swapchainImage = this.swapchainImages.getLong(this.currentImageIndex);
 		long acquireSem = this.acquireSemaphores[this.currentAcquireSemaphore];
 		long presentSem = this.presentSemaphores[this.currentImageIndex];
-		if (rt.isHdrPresentActive()) {
-			VulkanCommandEncoder enc = (VulkanCommandEncoder) commandEncoder;
-			rt.presentHdr(enc, swapchainImage, this.swapchainWidth, this.swapchainHeight, acquireSem, presentSem);
+		if (path == RtHdr.PresentPath.HDR_WORLD && rt.presentHdr(enc, swapchainImage, this.swapchainWidth,
+				this.swapchainHeight, acquireSem, presentSem)) {
 			caustica$presentGeneratedFramesHdr(enc, rt);
 			ci.cancel();
 			return;
 		}
-		// Non-RT frame (menu, title panorama, loading screen) on a PQ swapchain: vanilla's raw SDR blit would
-		// misdisplay (SDR bytes reinterpreted as PQ codes). Convert sRGB -> PQ at paper white instead. Falls
-		// through to vanilla SDR if conversion resources aren't ready or the source view is not a Vulkan view.
-		if (rt.isPqSdrPresentActive()) {
-			long sdrView = caustica$vkImageView(textureView);
-			if (sdrView != 0L && rt.presentSdrToPq((VulkanCommandEncoder) commandEncoder, swapchainImage,
-					this.swapchainWidth, this.swapchainHeight, sdrView, acquireSem, presentSem)) {
-				ci.cancel();
-			}
+		long sdrView = caustica$vkImageView(textureView);
+		if (sdrView == 0L) return;
+		if (this.caustica$pqPresenter == null) {
+			this.caustica$pqPresenter = new RtPqPresenter(this.device);
 		}
+		this.caustica$pqPresenter.presentSdr(enc, swapchainImage, this.swapchainWidth, this.swapchainHeight,
+				sdrView, acquireSem, presentSem);
+		ci.cancel();
 	}
 
 	@Unique

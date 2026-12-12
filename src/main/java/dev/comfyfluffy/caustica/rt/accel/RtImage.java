@@ -4,10 +4,7 @@ import org.lwjgl.util.vma.Vma;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VkDevice;
 
-/**
- * A VMA-backed image + view, created in {@code VK_IMAGE_LAYOUT_GENERAL}. Used for RT output
- * storage images. Created via {@link dev.comfyfluffy.caustica.rt.RtContext#createStorageImage}; freed with {@link #destroy()}.
- */
+/** A VMA-backed image and view. Both must be destroyed before the owning allocator. */
 public final class RtImage {
     public final long image;
     public final long allocation;

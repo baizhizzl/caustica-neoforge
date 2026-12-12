@@ -381,7 +381,34 @@ public final class RtContext {
     public RtImage createStorageImage(int width, int height, int format, String label, int extraUsage) {
         int usage = VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT
                 | VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT | extraUsage;
-        requireStorageImageSupport(width, height, format, usage, label);
+        RtImage result = allocateStorageImage(vk, vma, width, height, format, usage, label);
+        try {
+            RtDebugLabels.nameImage(this, result.image, label);
+            RtDebugLabels.nameImageView(this, result.view, label + " view");
+            submitSync(cmd -> {
+                try (MemoryStack stack = MemoryStack.stackPush(); RtDebugLabels.Scope ignored = RtDebugLabels.scope(this, cmd, "init " + label)) {
+                    VkImageMemoryBarrier.Buffer b = VkImageMemoryBarrier.calloc(1, stack);
+                    b.get(0).sType$Default().oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED).newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
+                            .srcAccessMask(0).dstAccessMask(VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT
+                                    | VK10.VK_ACCESS_TRANSFER_READ_BIT | VK10.VK_ACCESS_TRANSFER_WRITE_BIT)
+                            .srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+                            .image(result.image);
+                    b.get(0).subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).levelCount(1).layerCount(1);
+                    VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                            0, null, null, b);
+                }
+            });
+            return result;
+        } catch (Throwable t) {
+            result.destroy();
+            throw t;
+        }
+    }
+
+    /** Caller owns the initial UNDEFINED layout transition and the allocator lifetime. */
+    static RtImage allocateStorageImage(VkDevice vk, long vma, int width, int height, int format,
+                                        int usage, String label) {
+        requireStorageImageSupport(vk, width, height, format, usage, label);
         long image = 0L;
         long allocation = 0L;
         long view = 0L;
@@ -401,7 +428,6 @@ public final class RtContext {
                 check(Vma.vmaCreateImage(vma, ici, iaci, pImage, pAlloc, null), "vmaCreateImage");
                 image = pImage.get(0);
                 allocation = pAlloc.get(0);
-                RtDebugLabels.nameImage(this, image, label);
 
                 VkImageViewCreateInfo vci = VkImageViewCreateInfo.calloc(stack).sType$Default()
                         .image(image).viewType(VK10.VK_IMAGE_VIEW_TYPE_2D).format(format);
@@ -409,22 +435,7 @@ public final class RtContext {
                 LongBuffer pView = stack.mallocLong(1);
                 check(VK10.vkCreateImageView(vk, vci, null, pView), "vkCreateImageView");
                 view = pView.get(0);
-                RtDebugLabels.nameImageView(this, view, label + " view");
             }
-            long imageFinal = image;
-            submitSync(cmd -> {
-                try (MemoryStack stack = MemoryStack.stackPush(); RtDebugLabels.Scope ignored = RtDebugLabels.scope(this, cmd, "init " + label)) {
-                    VkImageMemoryBarrier.Buffer b = VkImageMemoryBarrier.calloc(1, stack);
-                    b.get(0).sType$Default().oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED).newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
-                            .srcAccessMask(0).dstAccessMask(VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT
-                                    | VK10.VK_ACCESS_TRANSFER_READ_BIT | VK10.VK_ACCESS_TRANSFER_WRITE_BIT)
-                            .srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-                            .image(imageFinal);
-                    b.get(0).subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).levelCount(1).layerCount(1);
-                    VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                            0, null, null, b);
-                }
-            });
             return new RtImage(vma, vk, image, allocation, view, width, height);
         } catch (Throwable t) {
             if (view != 0L) {
@@ -437,11 +448,14 @@ public final class RtContext {
         }
     }
 
-    private void requireStorageImageSupport(int width, int height, int format, int usage, String label) {
+    private static void requireStorageImageSupport(VkDevice vk, int width, int height, int format, int usage, String label) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkFormatProperties formatProperties = VkFormatProperties.calloc(stack);
             VK10.vkGetPhysicalDeviceFormatProperties(vk.getPhysicalDevice(), format, formatProperties);
-            int required = VK10.VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK10.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+            int required = VK10.VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+            if ((usage & VK10.VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
+                required |= VK10.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+            }
             if ((usage & VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0) {
                 required |= VK11.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
             }
@@ -583,6 +597,16 @@ public final class RtContext {
                     }
                 }
             }
+        }
+    }
+
+    /** Surface resources can outlive the RT allocator and its compute queue. */
+    public static void waitIdle(VkDevice device) {
+        RtContext current = currentOrNull();
+        if (current != null && current.vk == device) {
+            current.waitIdle();
+        } else {
+            check(VK10.vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
         }
     }
 

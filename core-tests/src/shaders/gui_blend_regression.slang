@@ -1,5 +1,6 @@
 // CPU-callable probes of the helpers used by the actual HDR compositor shader.
 import gui_blend_math;
+import display_color;
 
 bool rgbNear(float3 actual, float3 expected, float tolerance = 1.0e-5) {
     return all(abs(actual - expected) <= tolerance);
@@ -60,4 +61,30 @@ export __extern_cpp uint testUiReconstructsPqAfterLinearHdrCompositing() {
     float4 ui = resolveGuiUi(scene, result, 0.4, 0.0);
     if (!validUi(ui, scene, result)) return 1u;
     return ui.a > 0.48 && ui.a < 0.49 ? 0u : 2u;
+}
+
+export __extern_cpp uint testDisplayTransforms() {
+    float3 code = pqEncode(float3(0.0, 100.0, 10000.0));
+    if (!rgbNear(code, float3(0.0, 0.5080784, 1.0), 2.0e-5)) return 1u;
+    if (!rgbNear(pqDecode(code), float3(0.0, 100.0, 10000.0), 0.02)) return 2u;
+    float3 mid = bilinearSrgb(float3(0.0), float3(1.0), float3(1.0), float3(0.0), float2(0.5));
+    if (!rgbNear(mid, float3(0.5))) return 4u;
+    if (!rgbNear(mul(BT709_TO_BT2020, mid), mid)) return 8u;
+    return rgbNear(srgbEncode(mid), float3(0.735357)) ? 0u : 16u;
+}
+
+export __extern_cpp uint testPqDither() {
+    float total = 0.0;
+    float amplitude = 0.0;
+    for (int i = 0; i < 256; ++i) {
+        int2 pos = int2(i % 16, i / 16);
+        float3 v = ditherPq10Bit(float3(0.5), pos);
+        if (any(v != v.xxx) || any(v != ditherPq10Bit(float3(0.5), pos))) return 1u;
+        if (any(ditherPq10Bit(float3(0.0), pos) != 0.0)
+                || any(ditherPq10Bit(float3(1.0), pos) != 1.0)) return 2u;
+        total += v.x - 0.5;
+        amplitude = max(amplitude, abs(v.x - 0.5));
+    }
+    if (amplitude < 0.0004 || amplitude > 0.5 / 1023.0 + 1.0e-7) return 4u;
+    return abs(total / 256.0) < 0.00002 ? 0u : 8u;
 }

@@ -26,6 +26,14 @@ import dev.comfyfluffy.caustica.CausticaMod;
  * then reports the surface formats and selects HDR10/PQ capability from the advertised pairs.
  */
 public final class RtHdr {
+    public enum PresentPath { NATIVE_SDR, EMBED_SDR, HDR_WORLD }
+
+    /** Only the main target contains the GUI when overlay capture is unavailable. */
+    static PresentPath presentPath(boolean pqSwapchain, boolean hdrWorldReady, boolean overlayEnabled) {
+        if (!pqSwapchain) return PresentPath.NATIVE_SDR;
+        return hdrWorldReady && overlayEnabled ? PresentPath.HDR_WORLD : PresentPath.EMBED_SDR;
+    }
+
     // VK_EXT_swapchain_colorspace color-space enum values (not all are in the LWJGL VK10 constants).
     private static final int CS_SRGB_NONLINEAR = 0;
     private static final int CS_DISPLAY_P3_NONLINEAR = 1000104001;

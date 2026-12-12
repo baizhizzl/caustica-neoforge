@@ -6,6 +6,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 final class RtHdrTest {
+    @Test
+    void pqAlwaysEncodesTheMainTargetWithoutAUsableHdrComposite() {
+        assertEquals(RtHdr.PresentPath.EMBED_SDR, RtHdr.presentPath(true, false, false));
+        assertEquals(RtHdr.PresentPath.EMBED_SDR, RtHdr.presentPath(true, false, true));
+        assertEquals(RtHdr.PresentPath.EMBED_SDR, RtHdr.presentPath(true, true, false));
+        assertEquals(RtHdr.PresentPath.HDR_WORLD, RtHdr.presentPath(true, true, true));
+        assertEquals(RtHdr.PresentPath.NATIVE_SDR, RtHdr.presentPath(false, true, true));
+    }
+
     private static final float EPSILON = 0.000001f;
 
     @Test

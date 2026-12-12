@@ -112,19 +112,18 @@ public final class RtGuiBlend {
         return segmented;
     }
 
-    static void beginSegments(RenderTarget overlay) {
+    static void beginSegments(RenderTarget overlay, boolean captureCoverage) {
         if (segmented) return;
         segmented = true;
+        if (!captureCoverage) return;
         uiCoverage = sized(uiCoverage, "FG GUI coverage", overlay.width, overlay.height);
-        if (!coverageStarted) {
-            RenderSystem.getDevice().createCommandEncoder().clearColorTexture(uiCoverage.getColorTexture(),
-                    new org.joml.Vector4f());
-            coverageStarted = true;
-        }
+        RenderSystem.getDevice().createCommandEncoder().clearColorTexture(uiCoverage.getColorTexture(),
+                new org.joml.Vector4f());
+        coverageStarted = true;
     }
 
     static void mergeCoverage(RenderTarget layer, Mode mode) {
-        if (uiCoverage == null) return;
+        if (!coverageStarted) return;
         RenderPipeline pipeline = COVERAGE.computeIfAbsent(mode, key -> RenderPipeline.builder(RenderPipelines.GLOBALS_SNIPPET)
                 .withLocation("pipeline/caustica_gui_coverage_" + key.name().toLowerCase(java.util.Locale.ROOT))
                 .withVertexShader("core/screenquad")
@@ -155,11 +154,6 @@ public final class RtGuiBlend {
                 : ((VulkanGpuTextureView) uiCoverage.getColorTextureView()).vkImageView();
     }
 
-    static long coverageViewOr(long fallback) {
-        long view = coverageView();
-        return view == 0L ? fallback : view;
-    }
-
     static void compositeSdr(RenderTarget main, RenderTarget overlay, Mode mode) {
         var encoder = RenderSystem.getDevice().createCommandEncoder();
         try (RenderPass pass = encoder.createRenderPass(() -> "GUI " + mode.name(),
@@ -179,8 +173,8 @@ public final class RtGuiBlend {
         }
     }
 
-    static void resolveSdrUi(RenderTarget main, RenderTarget overlay) {
-        if (!hudlessReady || sdrHudless.width != main.width || sdrHudless.height != main.height) {
+    static void resolveSdrUi(RenderTarget main) {
+        if (!coverageStarted || !hudlessReady || sdrHudless.width != main.width || sdrHudless.height != main.height) {
             return;
         }
         resolvedSdrUi = sized(resolvedSdrUi, "FG resolved SDR UI", main.width, main.height);

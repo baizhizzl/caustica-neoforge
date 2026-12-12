@@ -5,6 +5,7 @@
 // and the shared ACES 2.0 output transform for each display.
 
 import display_common;
+import display_color;
 import bindings;
 
 [[vk::push_constant]] DisplayPush pc;
@@ -179,50 +180,12 @@ float3 luminanceGamma(float3 linearDisplayColor, float3 lumaCoefficients) {
     return color * min(scale, gamutLimitedScale);
 }
 
-float srgbDecodeChannel(float code) {
-    return code <= 0.04045 ? code / 12.92 : pow((code + 0.055) / 1.055, 2.4);
-}
-
-float srgbEncodeChannel(float linearValue) {
-    return linearValue <= 0.0031308
-            ? 12.92 * linearValue
-            : 1.055 * pow(linearValue, 1.0 / 2.4) - 0.055;
-}
-
-float3 srgbDecode(float3 code) {
-    return float3(srgbDecodeChannel(code.r), srgbDecodeChannel(code.g), srgbDecodeChannel(code.b));
-}
-
-float3 srgbEncode(float3 linearColor) {
-    return float3(
-            srgbEncodeChannel(linearColor.r),
-            srgbEncodeChannel(linearColor.g),
-            srgbEncodeChannel(linearColor.b));
-}
-
 float3 displayGammaSdr(float3 displayColor) {
     float3 code = clamp(displayColor, 0.0, 1.0);
     if (abs(pc.gamma - 1.0) < 1.0e-6) {
         return code;
     }
     return clamp(srgbEncode(luminanceGamma(srgbDecode(code), BT709_LUMA)), 0.0, 1.0);
-}
-
-static const float PQ_M1 = 0.1593017578125;
-static const float PQ_M2 = 78.84375;
-static const float PQ_C1 = 0.8359375;
-static const float PQ_C2 = 18.8515625;
-static const float PQ_C3 = 18.6875;
-
-float3 pqDecode(float3 code) {
-    float3 p = pow(clamp(code, 0.0, 1.0), float3(1.0 / PQ_M2));
-    float3 y = max((p - PQ_C1) / max(PQ_C2 - PQ_C3 * p, float3(1.0e-6)), float3(0.0));
-    return pow(y, float3(1.0 / PQ_M1)) * 10000.0;
-}
-
-float3 pqEncode(float3 nits) {
-    float3 y = pow(max(nits, float3(0.0)) / 10000.0, float3(PQ_M1));
-    return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), float3(PQ_M2));
 }
 
 float3 displayGammaHdr(float3 pqColor) {
@@ -233,18 +196,6 @@ float3 displayGammaHdr(float3 pqColor) {
     float3 normalizedNits = clamp(pqDecode(pqColor) / peak, 0.0, 1.0);
     float3 adjustedNits = peak * luminanceGamma(normalizedNits, BT2020_LUMA);
     return clamp(pqEncode(adjustedNits), 0.0, 1.0);
-}
-
-// Spatial Interleaved Gradient Noise mapped to a zero-mean symmetric triangular PDF on [-1, 1] (1 LSB
-// span in 8-bit UNORM). Kept spatially stationary so post-RR 8-bit SDR quantization eliminates sky,
-// volumetric-haze, and underwater gradient banding without introducing static shimmer into DLSS-FG.
-float3 ditherSdr8Bit(float3 sdrColor, int2 pix) {
-    if (all(sdrColor <= float3(1.0e-5))) {
-        return float3(0.0);
-    }
-    float u = frac(52.9829189 * frac(dot(float2(pix) + 0.5, float2(0.06711056, 0.00583715))));
-    float tri = u < 0.5 ? (sqrt(2.0 * u) - 1.0) : (1.0 - sqrt(2.0 * (1.0 - u)));
-    return clamp(sdrColor + tri * (1.0 / 255.0), 0.0, 1.0);
 }
 
 // Exposure -> log2 shaper -> trilinear LUT fetch. The LUT already bakes in ACES 2.0's gamut mapping to
@@ -338,6 +289,6 @@ void main(uint3 dispatchId : SV_DispatchThreadID, uint3 groupId : SV_GroupID,
     outputImage[pix] = float4(sdr, 1.0);
 
     if (pc.hdrEnabled != 0) {
-        hdrImage[pix] = float4(tonemapHdr(lookedAcesCg), 1.0);
+        hdrImage[pix] = float4(ditherPq10Bit(tonemapHdr(lookedAcesCg), pix), 1.0);
     }
 }

@@ -170,6 +170,11 @@ public final class RtUiOverlay {
         return target;
     }
 
+    /** A draw range can retain its redirected target after an earlier layer failed. */
+    public static RenderTarget drawTarget(RenderTarget target) {
+        return compositeFailed && owns(target) ? mainTarget() : target;
+    }
+
     public static boolean owns(RenderTarget target) {
         return target != null && target == overlay;
     }
@@ -193,7 +198,7 @@ public final class RtUiOverlay {
         try {
             RenderTarget main = mainTarget();
             RtComposite.INSTANCE.captureFgHudless(main);
-            RtGuiBlend.beginSegments(overlay);
+            RtGuiBlend.beginSegments(overlay, RtComposite.INSTANCE.needsFgUi());
             flushOrdinaryLayer(main);
             clearGuiColor(mode == RtGuiBlend.Mode.MULTIPLY ? WHITE_MASK : TRANSPARENT);
             return true;
@@ -223,7 +228,7 @@ public final class RtUiOverlay {
         try {
             RenderTarget main = mainTarget();
             RtComposite.INSTANCE.captureFgHudless(main);
-            RtGuiBlend.beginSegments(overlay);
+            RtGuiBlend.beginSegments(overlay, RtComposite.INSTANCE.needsFgUi());
             if (flushOrdinaryLayer(main)) {
                 clearGuiColor(TRANSPARENT);
             }
@@ -264,7 +269,7 @@ public final class RtUiOverlay {
         }
     }
 
-    private static void failComposite(String stage, Throwable t) {
+    static void failComposite(String stage, Throwable t) {
         compositeFailed = true;
         frameState.consume();
         org.slf4j.LoggerFactory.getLogger("Caustica")
@@ -289,7 +294,7 @@ public final class RtUiOverlay {
                 commitLayer(main, RtGuiBlend.Mode.OVER, false);
             }
             if (RtGuiBlend.segmented()) {
-                RtGuiBlend.resolveSdrUi(main, overlay);
+                RtGuiBlend.resolveSdrUi(main);
             }
         } catch (Throwable t) {
             failComposite("composite", t);
