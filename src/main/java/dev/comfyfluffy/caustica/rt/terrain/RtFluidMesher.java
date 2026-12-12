@@ -10,6 +10,9 @@ import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.util.Mth;
+import net.minecraft.world.level.block.HalfTransparentBlock;
+import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.WaterloggedTransparentBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
@@ -22,41 +25,25 @@ import net.neoforged.neoforge.client.fluid.FluidTintSource;
 /**
  * Custom fluid mesher used in place of vanilla {@link FluidRenderer} for every fluid in the RT terrain
  * pipeline. Adapted from {@code FluidRenderer.tesselate}, keeping its corner-height averaging
- * and flow-direction UVs, but fixing three habits that are invisible in a backface-culled rasterizer
- * and actively wrong once every emitted triangle is a real path-traced dielectric interface:
+ * and flow-direction UVs, while preserving clean single-sided dielectric interfaces:
  *
  * <ul>
- *   <li><b>No back faces.</b> Vanilla doubles the top face when {@code shouldRenderBackwardUpFace} and
- *       doubles every non-overlay side face unconditionally, relying on backface culling to hide one
- *       copy. We trace both sides of every triangle, so this doubled the water prim count and any-hit
- *       shadow work, and (with a duplicated, oppositely-wound copy at the same position) made the
- *       geometric normal ambiguous for medium tracking.
- *   <li><b>Real-shape neighbour occlusion.</b> Vanilla culls a fluid face using the neighbour's render
- *       <em>occlusion</em> shape ({@code getFaceOcclusionShape}), which is deliberately empty for any
- *       block with {@code noOcclusion()} — glass, stained glass, tinted glass, ice, slime, honey. Water
- *       therefore emits full faces against those blocks, and each one is a spurious water→air interface
- *       for us (an underwater glass structure reads as an air-filled dome: Fresnel + total internal
- *       reflection at grazing angles, absorption ending where it shouldn't). We cull instead using the
- *       neighbour's real (collision/visual) {@link BlockState#getShape}, which is still a full cube for
- *       all of those blocks — the boundary is then represented solely by the glass/ice/etc. block's own
- *       quad, never culled against a non-solid-shaped fluid.
- *   <li><b>Full height under any occluding ceiling.</b> Vanilla's {@code getHeight} only reports 1.0
- *       when the block above is the same fluid; a source block covered by an ordinary solid or a glass
- *       ceiling still reports {@code getOwnHeight()} (8/9), and its own occlusion special-case for the
- *       UP direction requires height==1.0 <em>and</em> a full occluder before it will cull that top
- *       face — so a covered fluid cell always gets a phantom top face (and, on the sides, a thin
- *       uncovered sliver up to y=1) that is merely invisible in vanilla (backface-culled from below, and
- *       no camera can be above an opaque ceiling to see the front). Here, a cell occluded from above
- *       (by real shape, so glass ceilings count too) reports height 1.0, matching the same-fluid-above
- *       rule and removing both the phantom face and the sliver.
- *   <li><b>Exact coordinates.</b> No 0.001 raster anti-z-fight insets/lifts — ray tracing doesn't
- *       z-fight, and the occlusion fixes above already remove every case that needed them.
+ *   <li><b>No back faces.</b> Emits outward-wound single-sided faces so geometric normals stay
+ *       unambiguous for ray-traced medium tracking and shadow any-hit traversal.
+ *   <li><b>Real-shape neighbour occlusion for solid and translucent dielectric blocks.</b> Culls fluid
+ *       faces using {@link BlockState#getShape} when the neighbour has {@link RenderShape#MODEL} and is
+ *       either an occluding block or a non-waterlogged {@link HalfTransparentBlock} (glass, stained
+ *       glass, tinted glass, ice, slime, honey). Cutout full-cube blocks (leaves, mangrove roots,
+ *       copper grates, spawners) and invisible blocks (barriers) never cull fluid faces.
+ *   <li><b>Full height under any occluding ceiling.</b> A cell occluded from above by a qualifying solid
+ *       or translucent dielectric ceiling reports height 1.0, eliminating phantom top faces and side
+ *       slivers beneath covered pools.
+ *   <li><b>Exact coordinates.</b> No 0.001 raster anti-z-fight insets/lifts.
  * </ul>
  *
  * Per-vertex cardinal lighting and the leaves/glass overlay sprite are also dropped: {@link RtTerrain}'s
- * {@code FluidCapture} never reads the light/overlay/normal fields {@link FluidRenderer.Output}'s
- * {@code VertexConsumer} is handed (it computes its own geometric normal and derives the water tint by
- * averaging the raw per-vertex colour), so there is nothing downstream to feed them for.
+ * {@code FluidCapture} computes its own geometric normal and derives the water tint by averaging the
+ * raw per-vertex colour.
  */
 final class RtFluidMesher {
     private RtFluidMesher() {
@@ -66,9 +53,8 @@ final class RtFluidMesher {
         return neighborFluidState.getType().isSame(fluidState.getType());
     }
 
-    /** Unchanged from vanilla: does THIS cell's own block state (a waterlogged partial block sharing
-     *  the cell with the fluid) occlude the fluid's own face in {@code direction}? Only matters for
-     *  waterlogged stairs/slabs/etc., which are solid-ish and already have a real occlusion shape. */
+    /** Does THIS cell's own block state (a waterlogged partial block sharing the cell with the fluid)
+     *  occlude the fluid's own face in {@code direction}? */
     private static boolean isFaceOccludedBySelf(BlockState state, Direction direction) {
         VoxelShape occluder = state.getFaceOcclusionShape(direction);
         if (occluder == Shapes.empty()) {
@@ -86,13 +72,36 @@ final class RtFluidMesher {
         return !isNeighborSameFluid(fluidState, neighborFluidState) && !isFaceOccludedBySelf(blockState, direction);
     }
 
-    /** Does {@code neighborState}'s REAL (collision/visual) shape occlude the fluid face pointing at it
-     *  in {@code towardNeighbor}? This is the fix over vanilla's occlusion-shape-based check: glass,
-     *  ice, slime, honey and tinted glass all report an empty render occlusion shape ({@code
-     *  noOcclusion()}) but keep a full-cube real shape (they're still solid to walk into), so this
-     *  correctly culls the fluid face against them while vanilla's check does not. */
+    /**
+     * Whether a neighbour block may occlude an adjacent fluid face via its {@link BlockState#getShape}.
+     * Only visible model blocks that either occlude normally or are solid translucent dielectrics
+     * (glass, stained/tinted glass, ice, slime, honey) qualify; cutout full-cube meshes (leaves,
+     * mangrove roots, copper grates, spawners) and invisible blocks (barriers) leave the fluid face intact.
+     */
+    static boolean canOccludeFluidNeighbor(BlockState neighborState) {
+        return canOccludeFluidNeighbor(
+                neighborState.getRenderShape(),
+                neighborState.canOcclude(),
+                neighborState.getBlock().getClass());
+    }
+
+    static boolean canOccludeFluidNeighbor(RenderShape renderShape, boolean canOcclude, Class<?> blockClass) {
+        if (renderShape != RenderShape.MODEL) {
+            return false;
+        }
+        if (canOcclude) {
+            return true;
+        }
+        return HalfTransparentBlock.class.isAssignableFrom(blockClass)
+                && !WaterloggedTransparentBlock.class.isAssignableFrom(blockClass);
+    }
+
+    /** Does a qualifying neighbour's real shape occlude the fluid face pointing at it in {@code towardNeighbor}? */
     private static boolean neighborOccludesFace(BlockAndTintGetter level, BlockPos neighborPos, BlockState neighborState,
                                                 Direction towardNeighbor, float faceHeight) {
+        if (!canOccludeFluidNeighbor(neighborState)) {
+            return false;
+        }
         VoxelShape neighborShape = neighborState.getShape(level, neighborPos);
         if (neighborShape.isEmpty()) {
             return false;

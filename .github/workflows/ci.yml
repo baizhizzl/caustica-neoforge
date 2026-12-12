@@ -31,6 +31,7 @@ on:
       - "native/**"
       - "shaders/**"
       - "src/**"
+  workflow_call:
 
 permissions:
   contents: read
@@ -216,6 +217,11 @@ jobs:
           tar -xf "${archive}" -C "${root}"
           echo "CAUSTICA_SLANGC=${root}/bin/slangc" >> "${GITHUB_ENV}"
           "${root}/bin/slangc" -version
+
+      - name: Run CPU shader regression tests
+        run: |
+          python3 core-tests/verify_shader_transport.py
+          python3 core-tests/verify_gui_blend.py
 
       - name: Download NGX shims
         uses: actions/download-artifact@v4

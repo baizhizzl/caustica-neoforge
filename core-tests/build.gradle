@@ -31,4 +31,8 @@ tasks.register("benchmarkAllocations", JavaExec) {
 }
 
 sourceSets { contracts }
-dependencies { contractsImplementation "org.ow2.asm:asm-tree:9.9" }
+dependencies {
+    contractsImplementation "org.ow2.asm:asm-tree:9.9"
+    testImplementation sourceSets.contracts.output
+    testImplementation "org.ow2.asm:asm-tree:9.9"
+}

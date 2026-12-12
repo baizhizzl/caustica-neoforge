@@ -25,6 +25,7 @@ public abstract class GuiRendererMixin {
 	@WrapMethod(method = "executeDrawRange")
 	private void caustica$compositeGuiLayers(Supplier<String> label, RenderTarget target,
 			GpuBufferSlice transforms, int start, int end, Operation<Void> original) {
+		target = RtUiOverlay.drawTarget(target);
 		if (!RtUiOverlay.owns(target)) {
 			original.call(label, target, transforms, start, end);
 			return;
@@ -32,6 +33,11 @@ public abstract class GuiRendererMixin {
 		RtUiOverlay.beginGuiRange();
 		int first = start;
 		while (first < end) {
+			RenderTarget current = RtUiOverlay.drawTarget(target);
+			if (current != target) {
+				original.call(label, current, transforms, first, end);
+				return;
+			}
 			RtGuiBlend.Mode mode = caustica$mode(first);
 			int next = first + 1;
 			while (next < end && caustica$mode(next) == mode) {
@@ -40,10 +46,12 @@ public abstract class GuiRendererMixin {
 			if (mode == RtGuiBlend.Mode.OVER) {
 				original.call(label, target, transforms, first, next);
 				RtUiOverlay.noteGuiDraws();
-			} else {
-				RtUiOverlay.beginGuiEffect(mode);
+			} else if (RtUiOverlay.beginGuiEffect(mode)) {
 				original.call(label, target, transforms, first, next);
 				RtUiOverlay.finishGuiEffect(mode);
+			} else {
+				original.call(label, RtUiOverlay.drawTarget(target), transforms, first, end);
+				return;
 			}
 			first = next;
 		}

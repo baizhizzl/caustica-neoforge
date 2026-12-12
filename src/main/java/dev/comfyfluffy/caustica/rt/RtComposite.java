@@ -40,13 +40,10 @@ import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VkBufferImageCopy;
 import org.lwjgl.vulkan.VkCommandBuffer;
-import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkImageBlit;
 import org.lwjgl.vulkan.VkImageCopy;
 import org.lwjgl.vulkan.VkImageMemoryBarrier;
-import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 import org.lwjgl.vulkan.VkMemoryBarrier;
-import org.lwjgl.vulkan.VkMemoryBarrier2;
 import org.lwjgl.vulkan.VkSamplerCreateInfo;
 
 import dev.comfyfluffy.caustica.rt.accel.RtAccel;
@@ -69,7 +66,6 @@ import dev.comfyfluffy.caustica.rt.pipeline.RtDlssFg;
 import dev.comfyfluffy.caustica.rt.pipeline.RtDlssRr;
 import dev.comfyfluffy.caustica.rt.overlay.RtWorldOverlay;
 import dev.comfyfluffy.caustica.rt.pipeline.RtHdrCompositePipeline;
-import dev.comfyfluffy.caustica.rt.pipeline.RtSdrPresentPipeline;
 import dev.comfyfluffy.caustica.rt.pipeline.RtExposure;
 import dev.comfyfluffy.caustica.rt.pipeline.RtPipeline;
 import dev.comfyfluffy.caustica.rt.pipeline.RtToneLut;
@@ -195,12 +191,13 @@ public final class RtComposite {
     // enabled. When the PQ swapchain is active, the combined UI overlay is composited over this image, then
     // this image is blitted straight to the swapchain.
     private RtImage hdrDisplayImage;
-    // Set true after this frame's display dispatch wrote hdrDisplayImage (HDR enabled + RT ran); gates the
-    // HDR present blit so a frame where RT did not run falls back to the vanilla SDR present.
+    // Only a fresh HDR world can bypass the SDR target. A PQ surface still converts SDR-only frames.
     private boolean hdrWrittenThisFrame;
     // Set true once this frame recorded the world trace that produced the guide buffers. Gates DLSS-FG so an
     // interpolated frame never reprojects against guides left over from a frame that skipped RT.
     private boolean rtRenderedThisFrame;
+    // Set true once recordFrame has populated the current rrOutput and exposure image; cleared on resize/destroy.
+    private boolean exrSourceReady;
     // Captured before the first UI layer touches HDR, then retained through every generated frame.
     private RtImage fgHdrHudlessImage;
     private boolean fgHdrHudlessCaptured;
@@ -208,7 +205,6 @@ public final class RtComposite {
     private boolean fgHdrUiReady;
     // Composites the combined UI overlay over hdrDisplayImage at paper white, just before present.
     private RtHdrCompositePipeline hdrCompositePipeline;
-    private long hdrUiSampler;
 
     private static final class PushSlot {
         final RtBuffer buffer;
@@ -218,11 +214,6 @@ public final class RtComposite {
             this.buffer = buffer;
         }
     }
-    // Menu/non-RT present: converts the SDR main target (sRGB) to PQ-encoded at paper white so menus,
-    // the title panorama and the loading screen present correctly to the PQ swapchain instead of being
-    // raw-copied (misdisplayed). Lazily created; the image is sized to the swapchain.
-    private RtSdrPresentPipeline sdrPresentPipeline;
-    private RtImage sdrPresentImage;
     // DLSS Frame Generation: per-generated-frame interpolated output images (backbuffer size/format), and
     // the jitter-free reprojection matrices derived from the MV view-projections each frame. In HDR mode
     // these hold DLSSG's raw PQ-encoded output, which is blitted straight to the (PQ) swapchain — no decode
@@ -232,6 +223,7 @@ public final class RtComposite {
     private int fgInterpH = -1;
     private int fgInterpFormat = Integer.MIN_VALUE;
     private boolean fgReset = true;
+    private final Matrix4f fgClipToView = new Matrix4f();
     private final Matrix4f fgClipToPrev = new Matrix4f();
     private final Matrix4f fgPrevToClip = new Matrix4f();
     private final Matrix4f fgMatTmp = new Matrix4f();
@@ -271,6 +263,8 @@ public final class RtComposite {
     private float mvCamDeltaX;
     private float mvCamDeltaY;
     private float mvCamDeltaZ;
+    private float frameJitterX;
+    private float frameJitterY;
     private boolean mvHasPrev;
     private float previousWaterWaveTime;
     private boolean waterWaveTimeValid;
@@ -360,7 +354,7 @@ public final class RtComposite {
         RtContext ctx = RtContext.currentOrNull();
         Minecraft mc = Minecraft.getInstance();
         if (!enabled() || failed || ctx == null || mc == null || mc.level == null
-                || rrOutput == null || exposure.image() == null
+                || !exrSourceReady || rrOutput == null || exposure.image() == null
                 || displayW <= 0 || displayH <= 0 || pendingGraphicsUse != null) {
             return null;
         }
@@ -391,8 +385,8 @@ public final class RtComposite {
                     value *= residualExposure;
                 }
                 // Residual exposure is expected to keep this seam comfortably centred in fp16. Clamp only
-                // true outliers/infinities so a pathological light cannot poison a grading application.
-                value = Math.clamp(value, -65504.0f, 65504.0f);
+                // true outliers/infinities and scrub NaN so a pathological sample cannot poison grading tools.
+                value = Float.isFinite(value) ? Math.clamp(value, -65504.0f, 65504.0f) : 0.0f;
                 exposedRgba[sample] = Float.floatToFloat16(value);
             }
 
@@ -957,15 +951,19 @@ public final class RtComposite {
             return;
         }
         ctx.waitIdle(); // resize is rare; no in-flight frame may use the old image/descriptor
+        exrSourceReady = false;
         if (displayImage != null) {
             displayImage.destroy();
+            displayImage = null;
         }
         if (hdrDisplayImage != null) {
             hdrDisplayImage.destroy();
+            hdrDisplayImage = null;
         }
         destroyBloomLevels();
         if (output != null) {
             output.destroy();
+            output = null;
         }
         if (continuationQueue != null) {
             continuationQueue.destroy();
@@ -981,10 +979,11 @@ public final class RtComposite {
         // than assuming a fixed ratio: different quality modes (and driver versions) use different
         // ratios, and DLSSD's own optimal-settings query is the source of truth for what it will accept.
         int[] optimal = rrEnabled ? RtDlssRr.INSTANCE.queryOptimalRenderSize(width, height) : null;
+        boolean effectiveRr = optimal != null && RtDlssRr.enabled();
         renderW = optimal != null ? optimal[0] : width;
         renderH = optimal != null ? optimal[1] : height;
-        renderSizeRrEnabled = rrEnabled;
-        renderSizeRrQuality = rrQuality;
+        renderSizeRrEnabled = effectiveRr;
+        renderSizeRrQuality = effectiveRr ? rrQuality : Integer.MIN_VALUE;
 
         // RT traces and DLSS-RR reconstruct scene-linear ACEScg in an HDR R16G16B16A16_SFLOAT target,
         // so radiance > 1 and wide-gamut colour survive to the display seam. displayImage stays
@@ -1077,6 +1076,13 @@ public final class RtComposite {
 
     private void recordFrame(RtContext ctx, RtPipeline active, GpuTexture nativeColor) {
         long dstImage = vkImage(nativeColor);
+        boolean rrPath = RtDlssRr.enabled();
+        if (rrPath && !RtDlssRr.INSTANCE.featureReadyFor(renderW, renderH, displayW, displayH)) {
+            // Create the RR feature in its own synchronous submit so an aborted frame command buffer
+            // never leaves an unsubmitted native feature handle cached as ready.
+            ctx.submitSync(c -> RtDlssRr.INSTANCE.ensureFeature(c.address(), renderW, renderH, displayW, displayH));
+        }
+        boolean rrReady = rrPath && RtDlssRr.INSTANCE.featureReadyFor(renderW, renderH, displayW, displayH);
         var encoder = (VulkanCommandEncoder) ((CommandEncoderAccessor) RenderSystem.getDevice().createCommandEncoder()).caustica$getBackend();
         RtGpuExecutor gpuExecutor = ctx.gpuExecutor();
         // Reserve the graphics-use value that guards this frame's reusable TLAS and entity resources.
@@ -1087,6 +1093,7 @@ public final class RtComposite {
         exposure.beginFrame(graphicsUseWaiter);
         pendingGraphicsUse = graphicsUse;
         boolean executed = false;
+        boolean skyStaticBaked = false;
         RtEntities.FrameEntities frameEntities = null;
         RtAccel.PreparedTlas frameTlas;
         try {
@@ -1097,14 +1104,15 @@ public final class RtComposite {
             try (MemoryStack stack = MemoryStack.stackPush(); RtDebugLabels.Scope frameLabel = RtDebugLabels.scope(ctx, cmd, "composite frame")) {
                 // RR drives the upscale: trace + jitter at render res, DLSS-RR denoises+upscales to display.
                 // A debug view observes this ordinary path; it never changes jitter or disables RR.
-                boolean rrPath = RtDlssRr.enabled();
                 float jitterX = 0f;
                 float jitterY = 0f;
-                if (rrPath) {
+                if (rrReady) {
                     CausticaJitter.INSTANCE.prepare(renderW, renderH, displayW);
                     jitterX = CausticaJitter.INSTANCE.jitterPixelsX() * jitterSignX();
                     jitterY = CausticaJitter.INSTANCE.jitterPixelsY() * jitterSignY();
                 }
+                frameJitterX = jitterX;
+                frameJitterY = jitterY;
 
                 boolean rrDone = false;
                 // Select the next BDA ring slot; the generated WorldPushData serializer fills it once all
@@ -1298,7 +1306,7 @@ public final class RtComposite {
                     }
                 }
                 try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("frame.skyLut")) {
-                    skyLut.record(cmd, pushBuf.deviceAddress);
+                    skyStaticBaked = skyLut.record(cmd, pushBuf.deviceAddress);
                 }
                 RtContext.memoryBarrier2(cmd, stack,
                         KHRSynchronization2.VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
@@ -1323,7 +1331,7 @@ public final class RtComposite {
                      RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.traceIndirect")) {
                     active.trace(cmd, renderW, renderH, pushConstants, 1);
                 }
-                if (rrPath && RtDlssRr.INSTANCE.ensureFeature(cmd.address(), renderW, renderH, displayW, displayH)) {
+                if (rrReady) {
                     VulkanCommandEncoder.memoryBarrier(cmd, stack); // NGX DLSS-RR external compute boundary
                     try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "DLSS-RR evaluate");
                          RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.dlssRr")) {
@@ -1408,11 +1416,18 @@ public final class RtComposite {
                     }
                     hdrWrittenThisFrame = false;
                 }
+                // Synchronize both displayImage compute writes (RAW) and any earlier vanilla color/transfer
+                // writes to mainRenderTarget dstImage (WAW) before copying displayImage into dstImage.
                 RtContext.memoryBarrier2(cmd, stack,
-                        KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                        KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR,
+                        KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                                | KHRSynchronization2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
+                                | KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                        KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR
+                                | KHRSynchronization2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
+                                | KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
                         KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
-                        KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR);
+                        KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR
+                                | KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
 
                 try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "copy composite to main target");
                      RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.copyOutput")) {
@@ -1426,12 +1441,16 @@ public final class RtComposite {
             }
             encoder.execute(cmd); // deferred into the frame's submission — correct for per-frame work
             executed = true;
+            if (skyStaticBaked) {
+                skyLut.acceptStaticLutBake();
+            }
             RtAccel.acceptTlasBuild(frameTlas);
             // Do not attach a merely reserved token: failed recording may never signal it. Once execute succeeds,
             // every owner in this frame's manifest is protected through the final overlay consumer.
             RtEntities.INSTANCE.markGraphicsUse(frameEntities, graphicsUse);
             exposure.markStateReadbackUse(graphicsUse);
             rtRenderedThisFrame = true;
+            exrSourceReady = true;
         } finally {
             if (!executed) {
                 currentTlasHandle = 0L;
@@ -1553,7 +1572,17 @@ public final class RtComposite {
      */
     private CelestialUv celestialUv(float moonPhaseIndex) {
         if (celestialUvAtlasHandle == 0L) {
-            setCelestialUvAtlas(celestialsAtlasView());
+            long celView = celestialsAtlasView();
+            if (celView != 0L) {
+                if (worldPipeline != null && worldPipeline.hasSkyAtlas() && atlasSampler != 0L) {
+                    RtContext ctx = RtContext.currentOrNull();
+                    if (ctx != null) {
+                        ctx.waitIdle();
+                    }
+                    worldPipeline.setSkyAtlas(celView, atlasSampler);
+                }
+                setCelestialUvAtlas(celView);
+            }
         }
         int phase = Math.clamp((int) moonPhaseIndex, 0, MOON_IDS.length - 1);
         if (phase != celestialUvMoonPhase) {
@@ -1681,21 +1710,6 @@ public final class RtComposite {
             hdrCompositePipeline.destroy();
             hdrCompositePipeline = null;
         }
-        if (hdrUiSampler != 0L) {
-            RtContext hdrCtx = RtContext.currentOrNull();
-            if (hdrCtx != null) {
-                VK10.vkDestroySampler(hdrCtx.vk(), hdrUiSampler, null);
-            }
-            hdrUiSampler = 0L;
-        }
-        if (sdrPresentPipeline != null) {
-            sdrPresentPipeline.destroy();
-            sdrPresentPipeline = null;
-        }
-        if (sdrPresentImage != null) {
-            sdrPresentImage.destroy();
-            sdrPresentImage = null;
-        }
         for (RtImage img : fgInterp) {
             if (img != null) {
                 img.destroy();
@@ -1731,6 +1745,7 @@ public final class RtComposite {
         }
         frameCaptured = false;
         rtRenderedThisFrame = false;
+        exrSourceReady = false;
         hdrWrittenThisFrame = false;
         pendingGraphicsUse = null;
         currentTlasHandle = 0L;
@@ -1790,11 +1805,13 @@ public final class RtComposite {
         return region;
     }
 
-    /** Whether the HDR present path (HDR image + combined UI -> PQ swapchain) should replace the vanilla SDR blit. */
-    public boolean isHdrPresentActive() {
-        return CausticaConfig.Rt.Hdr.enabled()
-                && hdrWrittenThisFrame
-                && hdrDisplayImage != null;
+    public RtHdr.PresentPath presentPath() {
+        boolean ready = hdrWrittenThisFrame && hdrDisplayImage != null && !failed && CausticaConfig.Rt.Hdr.enabled();
+        return RtHdr.presentPath(CausticaConfig.Rt.Hdr.swapchainPqActive(), ready, ready && RtUiOverlay.enabled());
+    }
+
+    boolean isHdrPresentActive() {
+        return presentPath() == RtHdr.PresentPath.HDR_WORLD;
     }
 
     /**
@@ -1812,76 +1829,48 @@ public final class RtComposite {
         return hdrDisplayImage != null ? hdrDisplayImage.image : 0L;
     }
 
-    /**
-     * Blit this frame's PQ-encoded HDR image straight into the swapchain image, replacing Minecraft's SDR
-     * blit. Replicates {@code VulkanGpuSurface.blitFromTexture}'s barrier + acquire-wait/present-signal
-     * sequence with the HDR {@link RtImage} as the (GENERAL-layout) source; an added memory barrier makes the
-     * display-compute writes visible to the blit read. The SDR main target is bypassed; the combined UI image
-     * is blended over the HDR image here at paper white before the swapchain blit. The magic stage/access
-     * values mirror vanilla {@code blitFromTexture} exactly. Y is flipped to match the vanilla swapchain blit.
-     */
-    public void presentHdr(VulkanCommandEncoder enc, long swapchainImage, int swapW, int swapH, long acquireSem, long presentSem) {
+    public int hdrBackbufferWidth() {
+        return hdrDisplayImage != null ? hdrDisplayImage.width : 0;
+    }
+
+    public int hdrBackbufferHeight() {
+        return hdrDisplayImage != null ? hdrDisplayImage.height : 0;
+    }
+
+    /** A recording failure can still select the composited SDR target before consuming the acquire semaphore. */
+    public boolean presentHdr(VulkanCommandEncoder enc, long swapchainImage, int swapW, int swapH,
+                              long acquireSem, long presentSem) {
         RtImage src = hdrDisplayImage;
-        int copyW = Math.min(swapW, src.width);
-        int copyH = Math.min(swapH, src.height);
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkCommandBuffer cmd = enc.allocateAndBeginTransientCommandBuffer();
 
-            if (RtDlssFg.enabled()) {
-                captureFgHdrHudless(cmd, stack, src);
+            try {
+                if (RtFramePresenter.INSTANCE.isActive()) {
+                    captureFgHdrHudless(cmd, stack, src);
+                }
+                boolean segmented = RtGuiBlend.segmented();
+                if (RtUiOverlay.pendingHdrComposite()) {
+                    recordHdrGuiLayer(cmd, stack, RtGuiBlend.Mode.OVER, !segmented && fgHdrHudlessCaptured);
+                    RtUiOverlay.markConsumed();
+                }
+                if (segmented && fgHdrHudlessCaptured && RtGuiBlend.coverageView() != 0L
+                        && hdrCompositePipeline != null && fgHdrUiImage != null
+                        && fgHdrUiImage.width == src.width && fgHdrUiImage.height == src.height) {
+                    // Resolve against the original world, rather than the background of only the last layer.
+                    hdrCompositePipeline.setImages(1, src.view, fgHdrHudlessImage.view, fgHdrUiImage.view,
+                            RtGuiBlend.coverageView(), RtPqPresenter.sampler());
+                    VulkanCommandEncoder.memoryBarrier(cmd, stack);
+                    hdrCompositePipeline.dispatch(cmd, 1, src.width, src.height, CausticaConfig.Rt.Hdr.uiNits(), 5);
+                    VulkanCommandEncoder.memoryBarrier(cmd, stack);
+                    fgHdrUiReady = true;
+                }
+            } catch (RuntimeException failure) {
+                RtContext.check(VK10.vkEndCommandBuffer(cmd), "vkEndCommandBuffer(discard HDR)");
+                RtUiOverlay.failComposite("HDR present", failure);
+                return false;
             }
-            if (RtUiOverlay.pendingHdrComposite()) {
-                recordHdrGuiLayer(cmd, stack, RtGuiBlend.Mode.OVER);
-                RtUiOverlay.markConsumed();
-            }
-            if (RtGuiBlend.segmented() && fgHdrHudlessCaptured
-                    && hdrCompositePipeline != null && fgHdrUiImage != null) {
-                // Resolve against the original world, rather than the background of only the last layer.
-                hdrCompositePipeline.setImages(1, src.view, fgHdrHudlessImage.view, fgHdrUiImage.view,
-                        RtGuiBlend.coverageView(), hdrUiSampler);
-                VulkanCommandEncoder.memoryBarrier(cmd, stack);
-                hdrCompositePipeline.dispatch(cmd, 1, src.width, src.height, CausticaConfig.Rt.Hdr.uiNits(), 5);
-                VulkanCommandEncoder.memoryBarrier(cmd, stack);
-                fgHdrUiReady = true;
-            }
-            // Swapchain UNDEFINED -> TRANSFER_DST, plus make the HDR compute writes visible to the blit read.
-            VkImageMemoryBarrier2.Buffer toDst = VkImageMemoryBarrier2.calloc(1, stack).sType$Default();
-            toDst.get(0).srcStageMask(0L).srcAccessMask(0L).dstStageMask(4096L).dstAccessMask(4096L)
-                    .oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED).newLayout(VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-                    .srcQueueFamilyIndex(-1).dstQueueFamilyIndex(-1).image(swapchainImage);
-            toDst.get(0).subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(1);
-            VkMemoryBarrier2.Buffer srcVis = VkMemoryBarrier2.calloc(1, stack).sType$Default();
-            srcVis.get(0).srcStageMask(65536L).srcAccessMask(65536L).dstStageMask(4096L).dstAccessMask(2048L);
-            VkDependencyInfo dep1 = VkDependencyInfo.calloc(stack).sType$Default().pImageMemoryBarriers(toDst).pMemoryBarriers(srcVis);
-            KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dep1);
-
-            // Blit HDR (GENERAL) -> swapchain (TRANSFER_DST), Y-flipped like vanilla.
-            VkImageBlit.Buffer region = VkImageBlit.calloc(1, stack);
-            region.get(0).srcSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
-            region.get(0).dstSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
-            region.get(0).srcOffsets(1).set(copyW, copyH, 1); // srcOffsets[0] = (0,0,0) from calloc
-            region.get(0).dstOffsets(0).set(0, copyH, 0);
-            region.get(0).dstOffsets(1).set(copyW, 0, 1);
-            VK10.vkCmdBlitImage(cmd, src.image, VK10.VK_IMAGE_LAYOUT_GENERAL, swapchainImage,
-                    VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region, VK10.VK_FILTER_NEAREST);
-
-            // Swapchain TRANSFER_DST -> PRESENT_SRC_KHR (1000001002).
-            VkImageMemoryBarrier2.Buffer toPresent = VkImageMemoryBarrier2.calloc(1, stack).sType$Default();
-            toPresent.get(0).srcStageMask(4096L).srcAccessMask(4096L).dstStageMask(65536L).dstAccessMask(0L)
-                    .oldLayout(VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL).newLayout(1000001002)
-                    .srcQueueFamilyIndex(-1).dstQueueFamilyIndex(-1).image(swapchainImage);
-            toPresent.get(0).subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(1);
-            VkMemoryBarrier2.Buffer mem2 = VkMemoryBarrier2.calloc(1, stack).sType$Default();
-            mem2.get(0).srcStageMask(4096L).srcAccessMask(2048L).dstStageMask(65536L).dstAccessMask(98304L);
-            VkDependencyInfo dep2 = VkDependencyInfo.calloc(stack).sType$Default().pImageMemoryBarriers(toPresent).pMemoryBarriers(mem2);
-            KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dep2);
-
-            if (VK10.vkEndCommandBuffer(cmd) != VK10.VK_SUCCESS) {
-                throw new IllegalStateException("vkEndCommandBuffer(hdr present) failed");
-            }
-            enc.waitSemaphore(acquireSem, 0L, 65536L);
-            enc.execute(cmd);
-            enc.signalSemaphore(presentSem, 0L, 4096L);
+            RtPqPresenter.blit(enc, cmd, stack, src, swapchainImage, swapW, swapH, acquireSem, presentSem);
+            return true;
         }
     }
 
@@ -1892,162 +1881,44 @@ public final class RtComposite {
                 .createCommandEncoder()).caustica$getBackend();
         VkCommandBuffer cmd = encoder.allocateAndBeginTransientCommandBuffer();
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            if (RtDlssFg.enabled()) captureFgHdrHudless(cmd, stack, hdrDisplayImage);
-            recordHdrGuiLayer(cmd, stack, mode);
+            if (RtFramePresenter.INSTANCE.isActive()) captureFgHdrHudless(cmd, stack, hdrDisplayImage);
+            recordHdrGuiLayer(cmd, stack, mode, false);
+        } finally {
+            RtContext.check(VK10.vkEndCommandBuffer(cmd), "vkEndCommandBuffer(HDR GUI layer)");
         }
-        RtContext.check(VK10.vkEndCommandBuffer(cmd), "vkEndCommandBuffer(HDR GUI layer)");
         encoder.execute(cmd);
     }
 
-    private void recordHdrGuiLayer(VkCommandBuffer cmd, MemoryStack stack, RtGuiBlend.Mode mode) {
-        ensureHdrUiResources();
+    private void recordHdrGuiLayer(VkCommandBuffer cmd, MemoryStack stack, RtGuiBlend.Mode mode, boolean singlePass) {
         RtContext ctx = RtContext.currentOrNull();
-        if (hdrCompositePipeline == null || ctx == null) return;
-        if (fgHdrUiImage == null || fgHdrUiImage.width != hdrDisplayImage.width || fgHdrUiImage.height != hdrDisplayImage.height) {
+        long overlayView = RtUiOverlay.overlayColorView();
+        if (ctx == null || overlayView == 0L) throw new IllegalStateException("HDR GUI resources unavailable");
+        if (hdrCompositePipeline == null) hdrCompositePipeline = RtHdrCompositePipeline.create(ctx);
+        // A valid storage descriptor is required even when this dispatch never writes resolved UI.
+        int width = fgHdrHudlessCaptured ? hdrDisplayImage.width : 1;
+        int height = fgHdrHudlessCaptured ? hdrDisplayImage.height : 1;
+        if (fgHdrUiImage == null || fgHdrUiImage.width != width || fgHdrUiImage.height != height) {
             if (fgHdrUiImage != null) {
                 ctx.waitIdle();
                 fgHdrUiImage.destroy();
+                fgHdrUiImage = null;
             }
-            fgHdrUiImage = ctx.createStorageImage(hdrDisplayImage.width, hdrDisplayImage.height,
+            fgHdrUiImage = ctx.createStorageImage(width, height,
                     VK10.VK_FORMAT_R16G16B16A16_SFLOAT, "FG HDR resolved UI");
         }
-        hdrCompositePipeline.setImages(0, hdrDisplayImage.view, RtUiOverlay.overlayColorView(), fgHdrUiImage.view,
-                RtGuiBlend.coverageViewOr(RtUiOverlay.overlayColorView()), hdrUiSampler);
+        // Single-pass non-segmented OVER uses slot 2 and sets SINGLE_PASS_FLAG so transparent pixels
+        // zero resolvedUiImage without sampling coverageImage and without rebinding slot 0.
+        int slot = singlePass ? 2 : 0;
+        int encodedMode = singlePass ? (mode.id() | RtHdrCompositePipeline.SINGLE_PASS_FLAG) : mode.id();
+        hdrCompositePipeline.setImages(slot, hdrDisplayImage.view, overlayView, fgHdrUiImage.view,
+                overlayView, RtPqPresenter.sampler());
         VulkanCommandEncoder.memoryBarrier(cmd, stack);
-        hdrCompositePipeline.dispatch(cmd, 0, hdrDisplayImage.width, hdrDisplayImage.height,
-                CausticaConfig.Rt.Hdr.uiNits(), mode.id());
+        hdrCompositePipeline.dispatch(cmd, slot, hdrDisplayImage.width, hdrDisplayImage.height,
+                CausticaConfig.Rt.Hdr.uiNits(), encodedMode);
         VulkanCommandEncoder.memoryBarrier(cmd, stack);
-        fgHdrUiReady = true;
-    }
-
-    /** Lazily create the HDR UI-composite compute pipeline + its nearest/clamp sampler (first HDR present). */
-    private void ensureHdrUiResources() {
-        if (hdrCompositePipeline != null) {
-            return;
+        if (singlePass) {
+            fgHdrUiReady = true;
         }
-        RtContext ctx = RtContext.get();
-        if (ctx == null || !ensureUiSampler(ctx)) {
-            return;
-        }
-        hdrCompositePipeline = RtHdrCompositePipeline.create(ctx);
-    }
-
-    /** Ensure the shared nearest/clamp sampler used to sample SDR/overlay targets in the present compute. */
-    private boolean ensureUiSampler(RtContext ctx) {
-        if (hdrUiSampler != 0L) {
-            return true;
-        }
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkSamplerCreateInfo sci = VkSamplerCreateInfo.calloc(stack).sType$Default()
-                    .magFilter(VK10.VK_FILTER_NEAREST).minFilter(VK10.VK_FILTER_NEAREST)
-                    .mipmapMode(VK10.VK_SAMPLER_MIPMAP_MODE_NEAREST)
-                    .addressModeU(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
-                    .addressModeV(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
-                    .addressModeW(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
-            var p = stack.mallocLong(1);
-            if (VK10.vkCreateSampler(ctx.vk(), sci, null, p) != VK10.VK_SUCCESS) {
-                return false;
-            }
-            hdrUiSampler = p.get(0);
-        }
-        return true;
-    }
-
-    /**
-     * Whether a non-RT frame (menu, title panorama, loading screen) should be SDR-&gt;PQ converted for
-     * present instead of vanilla's raw SDR blit. True when the PQ swapchain is active but this frame did
-     * not produce an HDR image ({@link #isHdrPresentActive()} false).
-     */
-    public boolean isPqSdrPresentActive() {
-        // The conversion is needed only while the CURRENT swapchain is PQ and this frame has no HDR
-        // image (menus/loading, or the short interval after the toggle changed but before configure()).
-        // Once configure recreates a native-SDR swapchain, vanilla's ordinary blit is correct.
-        return CausticaConfig.Rt.Hdr.swapchainPqActive()
-                && !isHdrPresentActive();
-    }
-
-    /**
-     * Present a non-RT (menu/loading) frame to the PQ swapchain: convert the SDR main target (sRGB-encoded
-     * rgba8, GENERAL layout, already holding the composited panorama + UI) to PQ-encoded at paper white via
-     * a compute pass into {@link #sdrPresentImage}, then blit that into the swapchain. Mirrors
-     * {@link #presentHdr} barrier-for-barrier; returns false (keep vanilla SDR blit) if resources are
-     * unavailable.
-     */
-    public boolean presentSdrToPq(VulkanCommandEncoder enc, long swapchainImage, int swapW, int swapH,
-            long sdrMainView, long acquireSem, long presentSem) {
-        if (sdrMainView == 0L || failed) {
-            return false;
-        }
-        RtContext ctx = RtContext.get();
-        if (ctx == null || !ensureUiSampler(ctx)) {
-            return false;
-        }
-        if (sdrPresentPipeline == null) {
-            sdrPresentPipeline = RtSdrPresentPipeline.create(ctx);
-        }
-        if (sdrPresentImage == null || sdrPresentImage.width != swapW || sdrPresentImage.height != swapH) {
-            if (sdrPresentImage != null) {
-                ctx.waitIdle();
-                sdrPresentImage.destroy();
-            }
-            sdrPresentImage = ctx.createStorageImage(swapW, swapH, VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
-                    "RT SDR->PQ present image " + swapW + "x" + swapH);
-        }
-        RtImage dst = sdrPresentImage;
-        int copyW = Math.min(swapW, dst.width);
-        int copyH = Math.min(swapH, dst.height);
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkCommandBuffer cmd = enc.allocateAndBeginTransientCommandBuffer();
-
-            // Make the prior GUI/overlay writes to the SDR main target visible to the compute sample.
-            VkMemoryBarrier2.Buffer pre = VkMemoryBarrier2.calloc(1, stack).sType$Default();
-            pre.get(0).srcStageMask(65536L).srcAccessMask(65536L).dstStageMask(2048L).dstAccessMask(98304L);
-            VkDependencyInfo preDep = VkDependencyInfo.calloc(stack).sType$Default().pMemoryBarriers(pre);
-            KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, preDep);
-
-            sdrPresentPipeline.setImages(dst.view, sdrMainView, hdrUiSampler);
-            sdrPresentPipeline.dispatch(cmd, dst.width, dst.height, CausticaConfig.Rt.Hdr.uiNits());
-
-            // Swapchain UNDEFINED -> TRANSFER_DST, plus make the compute write visible to the blit read.
-            VkImageMemoryBarrier2.Buffer toDst = VkImageMemoryBarrier2.calloc(1, stack).sType$Default();
-            toDst.get(0).srcStageMask(0L).srcAccessMask(0L).dstStageMask(4096L).dstAccessMask(4096L)
-                    .oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED).newLayout(VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-                    .srcQueueFamilyIndex(-1).dstQueueFamilyIndex(-1).image(swapchainImage);
-            toDst.get(0).subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(1);
-            VkMemoryBarrier2.Buffer srcVis = VkMemoryBarrier2.calloc(1, stack).sType$Default();
-            srcVis.get(0).srcStageMask(65536L).srcAccessMask(65536L).dstStageMask(4096L).dstAccessMask(2048L);
-            VkDependencyInfo dep1 = VkDependencyInfo.calloc(stack).sType$Default().pImageMemoryBarriers(toDst).pMemoryBarriers(srcVis);
-            KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dep1);
-
-            // Blit converted PQ image (GENERAL) -> swapchain (TRANSFER_DST), Y-flipped like vanilla.
-            VkImageBlit.Buffer region = VkImageBlit.calloc(1, stack);
-            region.get(0).srcSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
-            region.get(0).dstSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
-            region.get(0).srcOffsets(1).set(copyW, copyH, 1); // srcOffsets[0] = (0,0,0) from calloc
-            region.get(0).dstOffsets(0).set(0, copyH, 0);
-            region.get(0).dstOffsets(1).set(copyW, 0, 1);
-            VK10.vkCmdBlitImage(cmd, dst.image, VK10.VK_IMAGE_LAYOUT_GENERAL, swapchainImage,
-                    VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region, VK10.VK_FILTER_NEAREST);
-
-            // Swapchain TRANSFER_DST -> PRESENT_SRC_KHR (1000001002).
-            VkImageMemoryBarrier2.Buffer toPresent = VkImageMemoryBarrier2.calloc(1, stack).sType$Default();
-            toPresent.get(0).srcStageMask(4096L).srcAccessMask(4096L).dstStageMask(65536L).dstAccessMask(0L)
-                    .oldLayout(VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL).newLayout(1000001002)
-                    .srcQueueFamilyIndex(-1).dstQueueFamilyIndex(-1).image(swapchainImage);
-            toPresent.get(0).subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(1);
-            VkMemoryBarrier2.Buffer mem2 = VkMemoryBarrier2.calloc(1, stack).sType$Default();
-            mem2.get(0).srcStageMask(4096L).srcAccessMask(2048L).dstStageMask(65536L).dstAccessMask(98304L);
-            VkDependencyInfo dep2 = VkDependencyInfo.calloc(stack).sType$Default().pImageMemoryBarriers(toPresent).pMemoryBarriers(mem2);
-            KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dep2);
-
-            if (VK10.vkEndCommandBuffer(cmd) != VK10.VK_SUCCESS) {
-                throw new IllegalStateException("vkEndCommandBuffer(sdr present) failed");
-            }
-            enc.waitSemaphore(acquireSem, 0L, 65536L);
-            enc.execute(cmd);
-            enc.signalSemaphore(presentSem, 0L, 4096L);
-        }
-        return true;
     }
 
     /**
@@ -2065,9 +1936,13 @@ public final class RtComposite {
                 dst.image, VK10.VK_IMAGE_LAYOUT_GENERAL, region, VK10.VK_FILTER_LINEAR);
     }
 
+    boolean needsFgUi() {
+        return rtRenderedThisFrame && RtFramePresenter.INSTANCE.isActive();
+    }
+
     /** Preserve the SDR world before any ordinary or destination-dependent UI layer is composited. */
     public void captureFgHudless(RenderTarget main) {
-        if (rtRenderedThisFrame && RtDlssFg.enabled() && RtUiOverlay.enabled()
+        if (needsFgUi() && !isHdrPresentActive() && RtUiOverlay.enabled()
                 && main != null && main.getColorTexture() != null) {
             RtGuiBlend.captureSdrHudless(main);
         }
@@ -2084,6 +1959,7 @@ public final class RtComposite {
             if (fgHdrHudlessImage != null) {
                 ctx.waitIdle();
                 fgHdrHudlessImage.destroy();
+                fgHdrHudlessImage = null;
             }
             fgHdrHudlessImage = ctx.createStorageImage(src.width, src.height, VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
                     "FG HDR hudless capture (PQ) " + src.width + "x" + src.height);
@@ -2111,8 +1987,9 @@ public final class RtComposite {
      * never happen once RT is actively producing frames (DLSSG feature creation failing, an out-of-range
      * index, the evaluate itself failing) — the caller treats those as fatal and disables FG for the
      * session, same as any other FG present-record failure, rather than silently degrading to duplicated
-     * (non-interpolated) frames forever with no visible sign anything is wrong. Rotation-only matrices;
-     * camera translation is carried by the mvecs (cameraMotionIncluded).
+     * (non-interpolated) frames forever with no visible sign anything is wrong. Reprojection matrices
+     * include both camera rotation and camera translation ({@code mvCamDelta}); sub-pixel jitter is passed
+     * separately via {@code jitterOffset} so the matrices remain jitter-free.
      *
      * <p>{@code hdrBackbuffer} selects the HDR path. Per the DLSS-FG programming guide's HDR section, scRGB is
      * explicitly unsupported as a DLSS-FG input ("not suitable as inputs to DLSS-FG" — it wants a
@@ -2137,14 +2014,14 @@ public final class RtComposite {
                 throw new IllegalStateException("DLSSG feature not ready (ensureFgFeature failed)");
             }
             ensureFgInterp(ctx, count, swapW, swapH, fmt);
-            // clipToPrevClip = prevVP * inverse(curVP); prevClipToClip = curVP * inverse(prevVP). Both from
-            // the (rotation-only, camera-relative) MV view-projections, so jitter-free. updateMotion() has
-            // already advanced mvPrevProjView to the current frame, so this frame's previous view-projection
-            // is mvPushMatrix.
+            fgClipToView.set(frameProjection).invert();
+            // Current camera-relative point p_cur maps to previous camera-relative p_prev = p_cur + camDelta.
+            // Both matrices are built from the unjittered view-projections; updateMotion() has already
+            // advanced mvPrevProjView to the current frame, so the previous view-projection is mvPushMatrix.
             fgMatTmp.set(mvCurProjView).invert();
-            fgClipToPrev.set(mvPushMatrix).mul(fgMatTmp);
+            fgClipToPrev.set(mvPushMatrix).translate(mvCamDeltaX, mvCamDeltaY, mvCamDeltaZ).mul(fgMatTmp);
             fgMatTmp.set(mvPushMatrix).invert();
-            fgPrevToClip.set(mvCurProjView).mul(fgMatTmp);
+            fgPrevToClip.set(mvCurProjView).translate(-mvCamDeltaX, -mvCamDeltaY, -mvCamDeltaZ).mul(fgMatTmp);
         }
         if (index < 1 || index > fgInterp.length || fgInterp[index - 1] == null) {
             throw new IllegalStateException(
@@ -2164,7 +2041,7 @@ public final class RtComposite {
         RtGuiBlend.Image sdrResolved = RtGuiBlend.resolvedSdrUi(swapW, swapH);
         boolean hdrUiReady = hdrBackbuffer && fgHdrUiReady && fgHdrUiImage != null
                 && fgHdrUiImage.width == swapW && fgHdrUiImage.height == swapH;
-        boolean overlayReady = RtUiOverlay.populatedThisFrame()
+        boolean overlayReady = RtUiOverlay.enabled() && RtUiOverlay.populatedThisFrame()
                 && RtUiOverlay.overlayWidth() == swapW && RtUiOverlay.overlayHeight() == swapH
                 && RtUiOverlay.overlayColorView() != 0L && RtUiOverlay.overlayColorImage() != 0L;
         boolean uiReady = hudlessReady && (hdrBackbuffer ? hdrUiReady : (sdrResolved != null || overlayReady));
@@ -2172,6 +2049,12 @@ public final class RtComposite {
                 : sdrResolved != null ? sdrResolved.view() : RtUiOverlay.overlayColorView();
         long uiImg = !uiReady ? 0L : hdrBackbuffer ? fgHdrUiImage.image
                 : sdrResolved != null ? sdrResolved.image() : RtUiOverlay.overlayColorImage();
+
+        float fgJitterX = renderW > 0 ? (-2.0f * frameJitterX / renderW) : 0.0f;
+        float fgJitterY = renderH > 0 ? (-2.0f * frameJitterY / renderH) : 0.0f;
+        // gMotion stores render-pixel deltas (prevPx - curPx); DLSS-G normalizes MVs into [-1, 1] UV deltas.
+        float fgMvScaleX = RtDlssFg.pixelToNormalizedMotionScale(renderW);
+        float fgMvScaleY = RtDlssFg.pixelToNormalizedMotionScale(renderH);
 
         VkCommandBuffer cmd = enc.allocateAndBeginTransientCommandBuffer();
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -2184,14 +2067,16 @@ public final class RtComposite {
                 hudlessView, hudlessImg, hudlessReady ? hudlessFmt : 0,
                 uiView, uiImg, uiReady ? hudlessFmt : 0,
                 out.view, out.image, fmt,
-                swapW, swapH, renderW, renderH, count, index, 1.0f, 1.0f,
+                swapW, swapH, renderW, renderH, count, index, fgJitterX, fgJitterY, fgMvScaleX, fgMvScaleY,
                 true /* depthInverted (reversed-Z) */, hdrBackbuffer /* colorBuffersHDR */,
                 true /* cameraMotionIncluded (in mvecs) */, fgReset,
-                fgClipToPrev, fgPrevToClip);
+                frameProjection, fgClipToView, fgClipToPrev, fgPrevToClip);
         if (VK10.vkEndCommandBuffer(cmd) != VK10.VK_SUCCESS) {
             throw new IllegalStateException("vkEndCommandBuffer(fg interpolate) failed");
         }
-        fgReset = false;
+        if (index >= count) {
+            fgReset = false;
+        }
         if (!ok) {
             throw new IllegalStateException("ngxshim_evaluate_dlssg failed (RtDlssFg.evaluate returned false)");
         }
@@ -2210,9 +2095,17 @@ public final class RtComposite {
     }
 
     private void ensureFgInterp(RtContext ctx, int count, int w, int h, int fmt) {
-        if (fgInterp.length == count && fgInterpW == w && fgInterpH == h && fgInterpFormat == fmt
-                && (count == 0 || fgInterp[0] != null)) {
-            return;
+        if (fgInterp.length == count && fgInterpW == w && fgInterpH == h && fgInterpFormat == fmt) {
+            boolean allPresent = true;
+            for (RtImage img : fgInterp) {
+                if (img == null) {
+                    allPresent = false;
+                    break;
+                }
+            }
+            if (allPresent) {
+                return;
+            }
         }
         boolean hasExisting = false;
         for (RtImage img : fgInterp) {
@@ -2229,10 +2122,25 @@ public final class RtComposite {
                 img.destroy();
             }
         }
-        fgInterp = new RtImage[count];
-        for (int i = 0; i < count; i++) {
-            fgInterp[i] = ctx.createStorageImage(w, h, fmt, "FG interp " + i + " " + w + "x" + h);
+        fgInterp = new RtImage[0];
+        fgInterpW = -1;
+        fgInterpH = -1;
+        fgInterpFormat = Integer.MIN_VALUE;
+
+        RtImage[] created = new RtImage[count];
+        try {
+            for (int i = 0; i < count; i++) {
+                created[i] = ctx.createStorageImage(w, h, fmt, "FG interp " + i + " " + w + "x" + h);
+            }
+        } catch (Throwable t) {
+            for (RtImage img : created) {
+                if (img != null) {
+                    img.destroy();
+                }
+            }
+            throw t;
         }
+        fgInterp = created;
         fgInterpW = w;
         fgInterpH = h;
         fgInterpFormat = fmt;

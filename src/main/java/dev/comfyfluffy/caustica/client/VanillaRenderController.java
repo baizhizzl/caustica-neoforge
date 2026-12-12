@@ -31,7 +31,7 @@ public final class VanillaRenderController {
 		this.worldSkipped = false;
 		this.baseReady = false;
 		this.inactiveReason = null;
-		this.rtActive = RtComposite.enabled();
+		this.rtActive = rtRuntimeWorkRequested();
 
 		if (!Boolean.valueOf(this.rtActive).equals(this.lastLoggedRtActive)) {
 			this.lastLoggedRtActive = this.rtActive;
@@ -103,9 +103,9 @@ public final class VanillaRenderController {
 		return this.rtActive;
 	}
 
-	/** Runtime work switch for per-frame RT work; mirrors {@link RtComposite#enabled()}. */
+	/** Runtime work switch for per-frame RT work; false once client shutdown begins. */
 	public static boolean rtRuntimeWorkRequested() {
-		return RtComposite.enabled();
+		return !CausticaClient.isShuttingDown() && RtComposite.enabled();
 	}
 
 	public void markRtCompositeResult(boolean success) {
@@ -132,8 +132,8 @@ public final class VanillaRenderController {
 		if (this.failureLatched || RtComposite.INSTANCE.hasFailed()) {
 			return "RT composite failure latch is set";
 		}
-		if (!RtComposite.enabled()) {
-			return "caustica.rt is false";
+		if (!rtRuntimeWorkRequested()) {
+			return CausticaClient.isShuttingDown() ? "client shutdown in progress" : "caustica.rt is false";
 		}
 		if (RtContext.currentOrNull() == null) {
 			return "RT context is not ready";

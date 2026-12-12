@@ -1,10 +1,17 @@
 package dev.comfyfluffy.caustica;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import com.electronwill.nightconfig.core.CommentedConfig;
+import com.electronwill.nightconfig.core.file.CommentedFileConfig;
+import com.electronwill.nightconfig.toml.TomlFormat;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class CausticaConfigTest {
@@ -171,6 +178,115 @@ final class CausticaConfigTest {
         } finally {
             CausticaConfig.Rt.DynamicLights.INTENSITY.set(prevIntensity);
             CausticaConfig.Rt.Visuals.SHARPNESS.set(prevSharpness);
+        }
+    }
+
+    @Test
+    void malformedTomlTypesFallBackInsteadOfThrowingClassCastException() {
+        var config = CommentedConfig.inMemory();
+        config.set("enabled", "true");
+        config.set("composite.spp", "4");
+        config.set("exposure.mode", 123);
+
+        assertEquals(null, CausticaConfig.readBoolean(config, "enabled"));
+        assertEquals(null, CausticaConfig.readNumber(config, "composite.spp"));
+        assertEquals(null, CausticaConfig.readString(config, "exposure.mode"));
+    }
+
+    @Test
+    void nonFiniteFloatsFallBackInsteadOfLeakingNaN() {
+        var contrast = CausticaConfig.Rt.Visuals.CONTRAST;
+        var key = CausticaConfig.Rt.Exposure.KEY;
+        float prevContrast = contrast.value();
+        float prevKey = key.value();
+        try {
+            contrast.set(Float.NaN);
+            assertEquals(contrast.defaultValue(), contrast.value(), 1.0e-6f);
+            contrast.set(Float.POSITIVE_INFINITY);
+            assertEquals(contrast.defaultValue(), contrast.value(), 1.0e-6f);
+
+            key.set(Float.NaN);
+            assertEquals(key.defaultValue(), key.value(), 1.0e-6f);
+            assertEquals(1.0f, CausticaConfig.Rt.Exposure.clampScale(Float.NaN), 1.0e-6f);
+            assertEquals(1.0f, CausticaConfig.Rt.Exposure.clampScale(Float.POSITIVE_INFINITY), 1.0e-6f);
+        } finally {
+            contrast.set(prevContrast);
+            key.set(prevKey);
+        }
+    }
+
+    @Test
+    void transientSystemPropertyOverrideIsNotPersistedUntilExplicitlySet() {
+        var debugView = CausticaConfig.Rt.Composite.DEBUG_VIEW;
+        String propKey = debugView.key();
+        String prevProp = System.getProperty(propKey);
+        int prevValue = debugView.value();
+        var config = CommentedConfig.inMemory();
+        try {
+            System.setProperty(propKey, "3");
+            debugView.reloadFromSystemProperties();
+            assertEquals(3, debugView.value());
+
+            debugView.writeToFile(config);
+            assertEquals(debugView.defaultValue(), config.<Integer>get(debugView.tomlPath()));
+
+            debugView.set(2);
+            debugView.writeToFile(config);
+            assertEquals(2, config.<Integer>get(debugView.tomlPath()));
+        } finally {
+            if (prevProp == null) {
+                System.clearProperty(propKey);
+            } else {
+                System.setProperty(propKey, prevProp);
+            }
+            debugView.reloadFromSystemProperties();
+            debugView.set(prevValue);
+        }
+    }
+
+    @Test
+    void outOfRangeTomlIntegersSaturateInsteadOfWrappingAndNonIntegersFallback() {
+        var config = CommentedConfig.inMemory();
+        config.set("high", 3_000_000_000L);
+        config.set("low", -3_000_000_000L);
+        config.set("exactDouble", 42.0);
+        config.set("fractional", 2.5);
+        config.set("nan", Double.NaN);
+        config.set("inf", Double.POSITIVE_INFINITY);
+
+        assertEquals(Integer.MAX_VALUE, CausticaConfig.readInt(config, "high"));
+        assertEquals(Integer.MIN_VALUE, CausticaConfig.readInt(config, "low"));
+        assertEquals(42, CausticaConfig.readInt(config, "exactDouble"));
+        assertNull(CausticaConfig.readInt(config, "fractional"));
+        assertNull(CausticaConfig.readInt(config, "nan"));
+        assertNull(CausticaConfig.readInt(config, "inf"));
+    }
+
+    @Test
+    void debugViewClampsToValidRange() {
+        var debugView = CausticaConfig.Rt.Composite.DEBUG_VIEW;
+        int prevValue = debugView.value();
+        try {
+            debugView.set(-5);
+            assertEquals(0, debugView.value());
+            debugView.set(9);
+            assertEquals(9, debugView.value());
+            debugView.set(99);
+            assertEquals(9, debugView.value());
+        } finally {
+            debugView.set(prevValue);
+        }
+    }
+
+    @Test
+    void saveConfigHandlesWriteFailureWithoutThrowing(@TempDir Path tempDir) throws Exception {
+        Path unwritableTarget = tempDir.resolve("config-as-dir");
+        Files.createDirectory(unwritableTarget);
+        try (CommentedFileConfig fileConfig = CommentedFileConfig.builder(unwritableTarget, TomlFormat.instance())
+                .sync()
+                .build()) {
+            fileConfig.set("enabled", true);
+            assertFalse(CausticaConfig.saveConfig(fileConfig, unwritableTarget));
         }
     }
 }

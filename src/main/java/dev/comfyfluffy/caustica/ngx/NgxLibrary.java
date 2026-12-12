@@ -1,5 +1,7 @@
 package dev.comfyfluffy.caustica.ngx;
 
+import dev.comfyfluffy.caustica.CausticaMod;
+
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -8,6 +10,7 @@ import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * FFM bindings for the NGX DLSS shim ({@code ngxshim.dll}).
@@ -33,10 +36,12 @@ public final class NgxLibrary {
 	private final MethodHandle dlssgAvailable;
 	private final MethodHandle dlssgMultiFrameCountMax;
 	private final MethodHandle createDlssg;
+	private final MethodHandle setDlssgJitter;
 	private final MethodHandle evaluateDlssg;
 	private final MethodHandle release;
 	private final MethodHandle shutdown;
 	private final MethodHandle lastResult;
+	private final AtomicBoolean warnedMissingDlssgJitter = new AtomicBoolean();
 
 	private NgxLibrary(SymbolLookup lookup) {
 		// int ngxshim_required_extensions(int wantDevice, char* outBuf, int bufLen)
@@ -104,6 +109,9 @@ public final class NgxLibrary {
 		this.createDlssg = optionalHandle(lookup, "ngxshim_create_dlssg",
 				FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
 						ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+		// void ngxshim_set_dlssg_jitter(feature, float jitterX, float jitterY)
+		this.setDlssgJitter = optionalHandle(lookup, "ngxshim_set_dlssg_jitter",
+				FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
 		// int ngxshim_evaluate_dlssg(cmd, feature, [backbuffer/depth/mvec/hudless/ui/outInterp/outReal: view,img,fmt]*7,
 		//   w,h, mvecDepthW, mvecDepthH, mfCount, mfIndex, mvScaleX, mvScaleY, depthInv, hdr, camMotion, reset, 4 matrices)
 		this.evaluateDlssg = optionalHandle(lookup, "ngxshim_evaluate_dlssg",
@@ -229,7 +237,7 @@ public final class NgxLibrary {
 	public int queryOptimalDlssd(int displayWidth, int displayHeight, int quality,
 	                             MemorySegment outRenderWidth, MemorySegment outRenderHeight, MemorySegment outSharpness) {
 		if (queryOptimalDlssd == null) {
-			return -1;
+			return 0xBAD00001; // NVSDK_NGX_Result_FAIL_FeatureNotSupported
 		}
 		try {
 			return (int) this.queryOptimalDlssd.invokeExact(displayWidth, displayHeight, quality,
@@ -316,6 +324,20 @@ public final class NgxLibrary {
 					nativeBackbufferFormat);
 		} catch (Throwable t) {
 			throw new RuntimeException("ngxshim_create_dlssg failed", t);
+		}
+	}
+
+	public void setDlssgJitter(MemorySegment feature, float jitterX, float jitterY) {
+		if (setDlssgJitter == null) {
+			if (warnedMissingDlssgJitter.compareAndSet(false, true)) {
+				CausticaMod.LOGGER.warn("Loaded NGX shim is missing ngxshim_set_dlssg_jitter; DLSS-FG jitter offset will remain zero");
+			}
+			return;
+		}
+		try {
+			this.setDlssgJitter.invokeExact(feature, jitterX, jitterY);
+		} catch (Throwable t) {
+			throw new RuntimeException("ngxshim_set_dlssg_jitter failed", t);
 		}
 	}
 

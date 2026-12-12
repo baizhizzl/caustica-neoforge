@@ -16,7 +16,6 @@ import dev.comfyfluffy.caustica.rt.accel.RtAccel;
 import dev.comfyfluffy.caustica.rt.accel.RtBuffer;
 import dev.comfyfluffy.caustica.rt.material.RtMaterialRegistry;
 import it.unimi.dsi.fastutil.floats.FloatArrayList;
-import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -102,7 +101,6 @@ public final class RtTerrain {
 
     private static final int SECTION_ENTRY_BYTES = 32; // {u64 primAddr, u64 uvAddr, u32 triBase[4]}
     private static final long NO_TESS_TOKEN = Long.MIN_VALUE;
-    private static final int NO_MISSING_INDEX = -1;
     private static final long NO_DIRTY_GROUP = 0L;
     // If no render frame has driven a streaming pass for this long, the 20 TPS tick takes over (loading
     // screens / hidden window — states where render-driven streaming has stopped).
@@ -111,7 +109,7 @@ public final class RtTerrain {
     // building generation and cap full hierarchy snapshots/uploads without adding noticeable edit latency.
     private static final long LIGHT_HIERARCHY_UPDATE_INTERVAL_NANOS = 50_000_000L;
 
-    private static int sectionTableInitialCapacity() {
+    static int sectionTableInitialCapacity() {
         return CausticaConfig.Rt.Terrain.SECTION_TABLE_INITIAL_CAPACITY.value();
     }
 
@@ -130,6 +128,10 @@ public final class RtTerrain {
     private final Object dirtyLock = new Object();
     private final LongOpenHashSet dirty = new LongOpenHashSet(); // edited sections to re-extract
     private final LongArrayList dirtyDrain = new LongArrayList();
+    private final LongOpenHashSet dirtyChunkReplaces = new LongOpenHashSet();
+    private final LongArrayList dirtyChunkReplaceDrain = new LongArrayList();
+    private final LongOpenHashSet dirtyBiomeReplaces = new LongOpenHashSet();
+    private final LongArrayList dirtyBiomeReplaceDrain = new LongArrayList();
     private final ArrayList<DirtyEvent> dirtyEvents = new ArrayList<>();
     private final ArrayList<DirtyEvent> dirtyEventDrain = new ArrayList<>();
     // Persistent desired window and queued work. The expensive section window is rebuilt only when the
@@ -137,11 +139,10 @@ public final class RtTerrain {
     private final LongOpenHashSet desired = new LongOpenHashSet();
     private final LongOpenHashSet desiredColumns = new LongOpenHashSet();
     private final LongOpenHashSet loadedColumns = new LongOpenHashSet();
-    private final LongArrayList missing = new LongArrayList();
-    private final Long2IntOpenHashMap missingIndex = new Long2IntOpenHashMap();
+    private final RtSectionScheduler scheduler = new RtSectionScheduler();
+    private final RtSectionScheduler.Queue missing = new RtSectionScheduler.Queue();
+    private final RtSectionScheduler.Queue reextract = new RtSectionScheduler.Queue();
     private final Long2LongOpenHashMap queuedDirtyGroup = new Long2LongOpenHashMap();
-    private final LongArrayList reextract = new LongArrayList();
-    private final LongOpenHashSet queuedReextract = new LongOpenHashSet();
     // Publish accumulators: window sync (tick) and completion drain (streaming pass) may run on different
     // frames, so evicted geometry waits here until the next publish pass retires it.
     private final List<SectionGeom> removed = new ArrayList<>();
@@ -150,6 +151,7 @@ public final class RtTerrain {
     // task whose token no longer matches is discarded. The active-task barrier spans worker + GPU lifetime.
     private final Long2LongOpenHashMap inFlight = new Long2LongOpenHashMap();
     private final Long2LongOpenHashMap inFlightDirtyGroup = new Long2LongOpenHashMap();
+    private final Long2LongOpenHashMap completedDirtyGroup = new Long2LongOpenHashMap();
     private final Long2ObjectOpenHashMap<DirtyGroup> dirtyGroups = new Long2ObjectOpenHashMap<>();
     private final ConcurrentLinkedQueue<SectionResult> completedBuilds = new ConcurrentLinkedQueue<>();
     private final Object activeTaskLock = new Object();
@@ -160,7 +162,7 @@ public final class RtTerrain {
     private long dirtyGroupSeq;
     private final RtSectionTable table = new RtSectionTable();
     private long staticInstancesRevision;
-    private boolean ready;
+    private volatile boolean ready;
     // Full-residency invalidation requested via LevelExtractor.allChanged() (dimension change via setLevel,
     // render-distance change, F3+A) or resource reload. Consumed on the next render-frame stream or tick.
     private volatile boolean fullClearRequested;
@@ -187,10 +189,10 @@ public final class RtTerrain {
     private long lastFrameStreamNanos;
 
     private RtTerrain() {
-        missingIndex.defaultReturnValue(NO_MISSING_INDEX);
         queuedDirtyGroup.defaultReturnValue(NO_DIRTY_GROUP);
         inFlight.defaultReturnValue(NO_TESS_TOKEN);
         inFlightDirtyGroup.defaultReturnValue(NO_DIRTY_GROUP);
+        completedDirtyGroup.defaultReturnValue(NO_DIRTY_GROUP);
     }
 
     /**
@@ -204,11 +206,22 @@ public final class RtTerrain {
     }
 
     public static boolean isSectionReady(BlockPos blockPos) {
+        if (!INSTANCE.ready) {
+            return false;
+        }
         int scx = SectionPos.blockToSectionCoord(blockPos.getX());
         int scy = SectionPos.blockToSectionCoord(blockPos.getY());
         int scz = SectionPos.blockToSectionCoord(blockPos.getZ());
+        ClientLevel level = Minecraft.getInstance().level;
+        if (level != null) {
+            int minSecY = level.getMinY() >> 4;
+            int maxSecY = (level.getMinY() + level.getHeight() - 1) >> 4;
+            scy = Math.clamp(scy, minSecY, maxSecY);
+        } else if (INSTANCE.windowValid) {
+            scy = Math.clamp(scy, INSTANCE.windowLoY, INSTANCE.windowHiY);
+        }
         long key = sectionKey(scx, scy, scz);
-        return INSTANCE.ready && ((INSTANCE.resident.containsKey(key) && INSTANCE.published.contains(key)) || INSTANCE.empty.contains(key));
+        return (INSTANCE.resident.containsKey(key) && INSTANCE.published.contains(key)) || INSTANCE.empty.contains(key);
     }
 
     /** Monotonic render-thread publication token, including world resets and coordinate rebases. */
@@ -331,6 +344,9 @@ public final class RtTerrain {
      */
     public static void markBlocksDirty(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
         RtTerrain terrain = INSTANCE;
+        if (!terrain.ready || !RtComposite.enabled()) {
+            return;
+        }
         synchronized (terrain.dirtyLock) {
             LongArrayList keys = new LongArrayList();
             for (int scx = (minX - 1) >> 4; scx <= (maxX + 1) >> 4; scx++) {
@@ -348,6 +364,37 @@ public final class RtTerrain {
                 terrain.dirtyEvents.add(new DirtyEvent(groupId, keys));
                 terrain.dirtyPending = true;
             }
+        }
+    }
+
+    /**
+     * Invalidate cached snapshots and schedule rebuilds after a full chunk packet replaces an already-loaded
+     * chunk column at {@code (chunkX, chunkZ)}. Resident neighbouring columns also re-extract so border
+     * face culling and fluid surface heights stay seamless. Thread-safe.
+     */
+    public static void markChunkReplaced(int chunkX, int chunkZ) {
+        RtTerrain terrain = INSTANCE;
+        if (!terrain.ready || !RtComposite.enabled()) {
+            return;
+        }
+        synchronized (terrain.dirtyLock) {
+            terrain.dirtyChunkReplaces.add(columnKey(chunkX, chunkZ));
+            terrain.dirtyPending = true;
+        }
+    }
+
+    /**
+     * Invalidate cached snapshots and schedule rebuilds for resident sections affected by a biome packet
+     * update in {@code (chunkX, chunkZ)}, including the 1-chunk biome-blend neighbourhood. Thread-safe.
+     */
+    public static void markChunkBiomesReplaced(int chunkX, int chunkZ) {
+        RtTerrain terrain = INSTANCE;
+        if (!terrain.ready || !RtComposite.enabled()) {
+            return;
+        }
+        synchronized (terrain.dirtyLock) {
+            terrain.dirtyBiomeReplaces.add(columnKey(chunkX, chunkZ));
+            terrain.dirtyPending = true;
         }
     }
 
@@ -427,9 +474,21 @@ public final class RtTerrain {
                     handleDirtySection(key, NO_DIRTY_GROUP);
                 }
             }
+            if (!dirtyChunkReplaceDrain.isEmpty()) {
+                for (LongIterator it = dirtyChunkReplaceDrain.iterator(); it.hasNext(); ) {
+                    long column = it.nextLong();
+                    handleChunkReplaced(columnX(column), columnZ(column), loY, hiY);
+                }
+            }
+            if (!dirtyBiomeReplaceDrain.isEmpty()) {
+                for (LongIterator it = dirtyBiomeReplaceDrain.iterator(); it.hasNext(); ) {
+                    long column = it.nextLong();
+                    handleChunkBiomesReplaced(columnX(column), columnZ(column), loY, hiY);
+                }
+            }
             if (!dirtyEventDrain.isEmpty()) {
                 for (DirtyEvent event : dirtyEventDrain) {
-                    handleDirtyEvent(event);
+                    handleDirtyEvent(chunkSource, event);
                 }
             }
         }
@@ -466,16 +525,18 @@ public final class RtTerrain {
         if (level == null || mc.player == null) {
             return;
         }
-        if (reextract.isEmpty() && missing.isEmpty()
+        int pbx = mc.player.getBlockX();
+        int pby = mc.player.getBlockY();
+        int pbz = mc.player.getBlockZ();
+        boolean needsRebase = shouldRebase(pbx, pby, pbz);
+        if (!needsRebase
+                && reextract.isEmpty() && missing.isEmpty()
                 && completedBuilds.isEmpty()
                 && !lightGrid.hasCompletions()
                 && !lightHierarchyDirty
                 && removed.isEmpty() && prepared.isEmpty()) {
             return;
         }
-        int pbx = mc.player.getBlockX();
-        int pby = mc.player.getBlockY();
-        int pbz = mc.player.getBlockZ();
         int pcx = pbx >> 4, pcz = pbz >> 4, psy = pby >> 4;
 
         ClientChunkCache chunkSource = level.getChunkSource();
@@ -485,7 +546,7 @@ public final class RtTerrain {
             drainCompletedBuilds(ctx, prepared, removed, completionResultsPerPass());
         }
 
-        if (!removed.isEmpty() || !prepared.isEmpty()) {
+        if (needsRebase || !removed.isEmpty() || !prepared.isEmpty()) {
             try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("terrain.publish")) {
                 applyBuildChanges(ctx, prepared, removed, shouldRebase(pbx, pby, pbz), pbx, pby, pbz);
                 removed.clear();
@@ -503,19 +564,14 @@ public final class RtTerrain {
 
         // Snapshot and dispatch a bounded number of new worker-owned section builds.
         try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("terrain.snapshotDispatch")) {
-            DispatchContext dispatch = null;
-            int dispatchSlots = Math.min(asyncDispatchPerPass(), Math.max(0, maxInflight() - inFlight.size()));
-            if (dispatchSlots > 0 && !reextract.isEmpty()) {
-                if (dispatch == null) {
-                    dispatch = dispatchContext(ctx, level);
+            int slots = Math.min(asyncDispatchPerPass(), Math.max(0, maxInflight() - inFlight.size()));
+            if (slots > 0 && (!reextract.isEmpty() || !missing.isEmpty())) {
+                scheduler.beginPass(slots, pcx, psy, pcz);
+                RtSectionScheduler.Ready ready = (x, z) -> neighborChunksReady(chunkSource, x, z);
+                DispatchContext dispatch = dispatchBuilds(ctx, level, reextract, ready, null);
+                if (scheduler.hasSlots() && !missing.isEmpty()) {
+                    dispatchBuilds(ctx, level, missing, ready, dispatch);
                 }
-                dispatchSlots -= dispatchReextract(dispatch, chunkSource, dispatchSlots, pcx, psy, pcz);
-            }
-            if (dispatchSlots > 0 && !missing.isEmpty()) {
-                if (dispatch == null) {
-                    dispatch = dispatchContext(ctx, level);
-                }
-                dispatchMissingBuilds(dispatch, chunkSource, dispatchSlots, pcx, psy, pcz);
             }
         }
 
@@ -543,7 +599,6 @@ public final class RtTerrain {
         desiredColumns.clear();
         loadedColumns.clear();
         missing.clear();
-        missingIndex.clear();
 
         for (int scx = pcx - radius; scx <= pcx + radius; scx++) {
             for (int scz = pcz - radius; scz <= pcz + radius; scz++) {
@@ -558,7 +613,6 @@ public final class RtTerrain {
         }
 
         pruneUndesired(removed);
-        removeKeysNotIn(queuedReextract, desired);
         windowValid = true;
         windowPcx = pcx;
         windowPcz = pcz;
@@ -568,9 +622,8 @@ public final class RtTerrain {
     }
 
     /**
-     * Slide the desired window after a section-boundary crossing: touch only the columns entering and
-     * leaving the (2r+1)² rect instead of rebuilding it (the rebuild — ~100k hash inserts + a full
-     * resident prune + a queue sort at r=32 — was a 10–30 ms hitch every 16 blocks of flight).
+     * Slide the desired window after a section-boundary crossing. Only the columns entering and
+     * leaving the (2r+1)² rectangle require changes to residency and queued work.
      */
     private void slideDesiredWindow(ClientChunkCache chunkSource, int pcx, int pcz,
                                     int radius, int loY, int hiY, List<SectionGeom> removed) {
@@ -661,6 +714,7 @@ public final class RtTerrain {
         for (int scy = loY; scy <= hiY; scy++) {
             long key = sectionKey(scx, scy, scz);
             desired.remove(key);
+            invalidateCompleted(key, NO_DIRTY_GROUP);
             clearQueuedWork(key, true);
             invalidateInFlight(key);
             empty.remove(key);
@@ -682,12 +736,51 @@ public final class RtTerrain {
         removeKeysNotIn(empty, desired);
         removeInFlightNotIn(desired);
         removeQueuedGroupsNotIn(desired);
+        removeCompletedGroupsNotIn(desired);
     }
 
-    private void handleDirtyEvent(DirtyEvent event) {
+    private void handleChunkReplaced(int cx, int cz, int loY, int hiY) {
+        for (int sy = loY; sy <= hiY; sy++) {
+            handleDirtySection(sectionKey(cx, sy, cz), NO_DIRTY_GROUP);
+        }
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (dx == 0 && dz == 0) {
+                    continue;
+                }
+                int nx = cx + dx;
+                int nz = cz + dz;
+                for (int sy = loY; sy <= hiY; sy++) {
+                    long key = sectionKey(nx, sy, nz);
+                    if (resident.containsKey(key) || inFlight.containsKey(key)
+                            || empty.contains(key) || completedDirtyGroup.containsKey(key)) {
+                        handleDirtySection(key, NO_DIRTY_GROUP);
+                    }
+                }
+            }
+        }
+    }
+
+    private void handleChunkBiomesReplaced(int cx, int cz, int loY, int hiY) {
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                int nx = cx + dx;
+                int nz = cz + dz;
+                for (int sy = loY; sy <= hiY; sy++) {
+                    long key = sectionKey(nx, sy, nz);
+                    snapshots.invalidate(key);
+                    if (resident.containsKey(key) || inFlight.containsKey(key) || completedDirtyGroup.containsKey(key)) {
+                        handleDirtySection(key, NO_DIRTY_GROUP);
+                    }
+                }
+            }
+        }
+    }
+
+    private void handleDirtyEvent(ClientChunkCache chunkSource, DirtyEvent event) {
         int groupMembers = 0;
         for (LongIterator it = event.keys().iterator(); it.hasNext(); ) {
-            if (canGroupDirtySection(it.nextLong())) {
+            if (canGroupDirtySection(chunkSource, it.nextLong())) {
                 groupMembers++;
             }
         }
@@ -702,26 +795,33 @@ public final class RtTerrain {
             long key = it.nextLong();
             long memberGroup = groupId != NO_DIRTY_GROUP
                     && dirtyGroups.containsKey(groupId)
-                    && canGroupDirtySection(key) ? groupId : NO_DIRTY_GROUP;
+                    && canGroupDirtySection(chunkSource, key) ? groupId : NO_DIRTY_GROUP;
             if (!handleDirtySection(key, memberGroup) && memberGroup != NO_DIRTY_GROUP) {
                 cancelDirtyGroup(memberGroup);
             }
         }
     }
 
-    private boolean canGroupDirtySection(long key) {
-        return desired.contains(key) && (resident.containsKey(key) || empty.contains(key));
+    private boolean canGroupDirtySection(ClientChunkCache chunkSource, long key) {
+        return canGroupDirtySection(desired.contains(key), resident.containsKey(key) || empty.contains(key),
+                neighborChunksReady(chunkSource, sectionX(key), sectionZ(key)));
+    }
+
+    static boolean canGroupDirtySection(boolean isDesired, boolean tracked, boolean neighborsReady) {
+        return isDesired && tracked && neighborsReady;
+    }
+
+    private void invalidateCompleted(long key, long dirtyGroup) {
+        long completedGroup = completedDirtyGroup.remove(key);
+        if (completedGroup != NO_DIRTY_GROUP && completedGroup != dirtyGroup) {
+            cancelDirtyGroup(completedGroup);
+        }
     }
 
     private boolean handleDirtySection(long key, long dirtyGroup) {
         snapshots.invalidate(key); // block data changed — the cached palette snapshot is stale
-        boolean wasEmpty = empty.remove(key);
-        if (wasEmpty && dirtyGroup != NO_DIRTY_GROUP) {
-            DirtyGroup group = dirtyGroups.get(dirtyGroup);
-            if (group != null) {
-                group.restoreEmptyKeys.add(key);
-            }
-        }
+        empty.remove(key);
+        invalidateCompleted(key, dirtyGroup);
         invalidateInFlight(key); // invalidate any in-flight build of the now-stale section
         if (!desired.contains(key)) {
             clearQueuedWork(key, true);
@@ -731,9 +831,7 @@ public final class RtTerrain {
         // (no eviction gap -> no flicker). Non-resident dirty keys re-enter the normal missing queue.
         SectionGeom g = resident.get(key);
         if (g != null) {
-            if (queuedReextract.add(key)) {
-                reextract.add(key);
-            }
+            reextract.add(key);
             setQueuedGroup(key, dirtyGroup);
             return true;
         } else {
@@ -745,12 +843,8 @@ public final class RtTerrain {
         if (resident.containsKey(key) || empty.contains(key) || inFlight.containsKey(key)) {
             return false;
         }
-        if (missingIndex.get(key) != NO_MISSING_INDEX) {
-            return false;
-        }
+        if (completedDirtyGroup.containsKey(key) || !missing.add(key)) return false;
         setQueuedGroup(key, NO_DIRTY_GROUP);
-        missingIndex.put(key, missing.size());
-        missing.add(key);
         return true;
     }
 
@@ -758,19 +852,14 @@ public final class RtTerrain {
         if (resident.containsKey(key) || empty.contains(key) || inFlight.containsKey(key)) {
             return false;
         }
-        // `missing` is unsorted; dispatch ranks it directly by distance from the player.
-        int index = missingIndex.get(key);
-        if (index == NO_MISSING_INDEX) {
-            missingIndex.put(key, missing.size());
-            missing.add(key);
-        }
+        missing.add(key);
         setQueuedGroup(key, dirtyGroup);
         return true;
     }
 
     private void clearQueuedWork(long key, boolean cancelGroup) {
-        removeMissing(key);
-        queuedReextract.remove(key);
+        missing.remove(key);
+        reextract.remove(key);
         clearQueuedGroup(key, cancelGroup);
     }
 
@@ -789,23 +878,7 @@ public final class RtTerrain {
     }
 
     private boolean isQueuedAnywhere(long key) {
-        return missingIndex.get(key) != NO_MISSING_INDEX
-                || queuedReextract.contains(key);
-    }
-
-    /** Remove an unsorted missing entry in O(1) by moving the last entry into its slot. */
-    private void removeMissing(long key) {
-        int index = missingIndex.remove(key);
-        if (index == NO_MISSING_INDEX) {
-            return;
-        }
-        int lastIndex = missing.size() - 1;
-        if (index != lastIndex) {
-            long movedKey = missing.getLong(lastIndex);
-            missing.set(index, movedKey);
-            missingIndex.put(movedKey, index);
-        }
-        missing.removeLong(lastIndex);
+        return missing.contains(key) || reextract.contains(key);
     }
 
     private void invalidateInFlight(long key) {
@@ -846,13 +919,29 @@ public final class RtTerrain {
         }
     }
 
+    private void removeCompletedGroupsNotIn(LongOpenHashSet keep) {
+        LongArrayList cancelGroups = new LongArrayList();
+        for (LongIterator it = completedDirtyGroup.keySet().iterator(); it.hasNext(); ) {
+            long key = it.nextLong();
+            if (!keep.contains(key)) {
+                long groupId = completedDirtyGroup.get(key);
+                it.remove();
+                if (groupId != NO_DIRTY_GROUP) {
+                    cancelGroups.add(groupId);
+                }
+            }
+        }
+        for (LongIterator it = cancelGroups.iterator(); it.hasNext(); ) {
+            cancelDirtyGroup(it.nextLong());
+        }
+    }
+
     /**
      * Whether a section may be built now: all eight of its horizontal neighbour chunks are loaded. We
      * extract using vanilla's model/fluid renderers, which read across chunk borders for cull faces and
      * (for fluids) the surrounding blocks that set a water surface's edge/corner heights. If a border
      * section is built while a neighbour chunk is still missing, those reads return air — the
-     * neighbour-facing faces and the shared water surface come out wrong, and nothing re-dirties the
-     * section once the chunk arrives (a bulk chunk load fires no per-block update). Deferring the build
+     * neighbour-facing faces and the shared water surface come out wrong. Deferring the build
      * until every neighbour is present makes the first build correct.
      *
      * <p>We deliberately gate on <em>all</em> neighbours, not just those inside the RT view window. A
@@ -880,6 +969,8 @@ public final class RtTerrain {
 
     private void drainDirty() {
         dirtyDrain.clear();
+        dirtyChunkReplaceDrain.clear();
+        dirtyBiomeReplaceDrain.clear();
         dirtyEventDrain.clear();
         if (!dirtyPending) {
             return;
@@ -888,8 +979,16 @@ public final class RtTerrain {
             for (LongIterator it = dirty.iterator(); it.hasNext(); ) {
                 dirtyDrain.add(it.nextLong());
             }
+            for (LongIterator it = dirtyChunkReplaces.iterator(); it.hasNext(); ) {
+                dirtyChunkReplaceDrain.add(it.nextLong());
+            }
+            for (LongIterator it = dirtyBiomeReplaces.iterator(); it.hasNext(); ) {
+                dirtyBiomeReplaceDrain.add(it.nextLong());
+            }
             dirtyEventDrain.addAll(dirtyEvents);
             dirty.clear();
+            dirtyChunkReplaces.clear();
+            dirtyBiomeReplaces.clear();
             dirtyEvents.clear();
             dirtyPending = false;
         }
@@ -920,182 +1019,36 @@ public final class RtTerrain {
                 mc.options.cutoutLeaves().get());
     }
 
-    /**
-     * Dispatch the best missing sections. {@code missing} is an indexed unsorted queue; every call scans
-     * its contiguous key array while collecting the top candidates by
-     * (column-distance², |Δy|) into a bounded
-     * max-heap — nearest-first order continuously tracks the player with no sort anywhere (the old
-     * sorted-queue approach re-sorted the whole list on every window rebuild, a multi-ms spike at high
-     * render distance). Ranking by <b>column</b> first makes the dispatch order column-coherent: all
-     * sections of a column share the same 3×3 chunk neighbourhood, and the pass-scoped
-     * {@link RenderRegionCache} dedupes {@code SectionCopy}s, so after a column's first snapshot the rest
-     * are nearly free.
-     */
-    private void dispatchMissingBuilds(DispatchContext dispatch, ClientChunkCache chunkSource, int remaining,
-                                       int pcx, int psy, int pcz) {
-        if (missing.isEmpty() || remaining <= 0) {
-            return;
-        }
-        // Over-collect 2x the remaining slots so candidates skipped for unready neighbour chunks (they cluster at
-        // the window edge) don't leave dispatch slots idle.
-        int k = Math.min(missing.size(), Math.max(8, remaining * 2));
-
-        long[] heapRank = new long[k];
-        long[] heapKey = new long[k];
-        int heapSize = 0;
-        for (int read = 0, n = missing.size(); read < n; read++) {
-            long key = missing.getLong(read);
-            // rank = columnDist²(16+) | |Δy|(0..15): column-major nearest-first.
-            long rank = distanceRank(key, pcx, psy, pcz);
-            if (heapSize < k) {
-                heapRank[heapSize] = rank;
-                heapKey[heapSize] = key;
-                siftUp(heapRank, heapKey, heapSize++);
-            } else if (rank < heapRank[0]) {
-                heapRank[0] = rank;
-                heapKey[0] = key;
-                siftDown(heapRank, heapKey, heapSize, 0);
-            }
-        }
-        // Heapsort the candidates ascending (best first), then dispatch up to the per-pass cap.
-        for (int end = heapSize - 1; end > 0; end--) {
-            long r = heapRank[0]; heapRank[0] = heapRank[end]; heapRank[end] = r;
-            long q = heapKey[0]; heapKey[0] = heapKey[end]; heapKey[end] = q;
-            siftDown(heapRank, heapKey, end, 0);
-        }
-        for (int i = 0; i < heapSize && remaining > 0; i++) {
-            long key = heapKey[i];
-            if (!desired.contains(key) || resident.containsKey(key) || empty.contains(key) || inFlight.containsKey(key)) {
-                removeMissing(key);
+    /** Dirty rebuilds keep their resident mesh visible until its replacement is published. */
+    private DispatchContext dispatchBuilds(RtContext ctx, ClientLevel level, RtSectionScheduler.Queue queue,
+                                           RtSectionScheduler.Ready ready, DispatchContext dispatch) {
+        boolean rebuilding = queue == reextract;
+        for (int i = 0; i < queue.size(); ) {
+            long key = queue.get(i);
+            if (rebuilding && (!resident.containsKey(key) || !desired.contains(key) || inFlight.containsKey(key))) {
+                queue.remove(key);
                 clearQueuedGroup(key, true);
                 continue;
             }
-            int sx = sectionX(key);
-            int sz = sectionZ(key);
-            if (!neighborChunksReady(chunkSource, sx, sz)) {
-                continue; // stays queued; dispatched once the neighbours load
-            }
-            removeMissing(key);
-            remaining--;
-            dispatchSectionBuild(dispatch, key, sx, sectionY(key), sz);
-        }
-    }
-
-    /** Max-heap sift-up on parallel (rank, key) arrays — worst candidate at the root. */
-    private static void siftUp(long[] rank, long[] key, int i) {
-        while (i > 0) {
-            int parent = (i - 1) >> 1;
-            if (rank[parent] >= rank[i]) {
-                return;
-            }
-            long r = rank[parent]; rank[parent] = rank[i]; rank[i] = r;
-            long q = key[parent]; key[parent] = key[i]; key[i] = q;
-            i = parent;
-        }
-    }
-
-    private static void siftDown(long[] rank, long[] key, int size, int i) {
-        while (true) {
-            int left = 2 * i + 1;
-            int right = left + 1;
-            int big = i;
-            if (left < size && rank[left] > rank[big]) {
-                big = left;
-            }
-            if (right < size && rank[right] > rank[big]) {
-                big = right;
-            }
-            if (big == i) {
-                return;
-            }
-            long r = rank[big]; rank[big] = rank[i]; rank[i] = r;
-            long q = key[big]; key[big] = key[i]; key[i] = q;
-            i = big;
-        }
-    }
-
-    /**
-     * Re-extraction of edited (dirty) sections that are still resident: dispatch a fresh
-     * rebuild while leaving the old geometry resident and traced, so it's swapped — never evicted
-     * with a gap — when the new mesh is published and the replaced geometry is retired. This
-     * is what prevents the visible flicker on block updates that plain eviction would cause.
-     */
-    private int dispatchReextract(DispatchContext dispatch, ClientChunkCache chunkSource, int remaining,
-                                  int pcx, int psy, int pcz) {
-        if (reextract.isEmpty()) {
-            return 0;
-        }
-        int k = Math.min(reextract.size(), Math.max(8, remaining * 2));
-        long[] heapRank = new long[k];
-        long[] heapKey = new long[k];
-        int heapSize = 0;
-        for (int i = 0; i < reextract.size(); ) {
-            long key = reextract.getLong(i);
-            if (!queuedReextract.contains(key)) {
-                if (!isQueuedAnywhere(key)) {
-                    clearQueuedGroup(key, true);
-                }
-                removeUnsorted(reextract, i);
-                continue;
-            }
-            // Skip ones the window pass freed this tick (out of view) — they're being retired, not rebuilt.
-            SectionGeom g = resident.get(key);
-            if (g == null || !desired.contains(key) || inFlight.containsKey(key)) {
-                queuedReextract.remove(key);
+            if (!scheduler.offer(key, ready)) {
                 clearQueuedGroup(key, true);
-                removeUnsorted(reextract, i);
-                continue;
-            }
-            int sx = g.sx >> 4;
-            int sz = g.sz >> 4;
-            if (!neighborChunksReady(chunkSource, sx, sz)) {
-                i++;
-                continue;
-            }
-            long rank = distanceRank(key, pcx, psy, pcz);
-            if (heapSize < k) {
-                heapRank[heapSize] = rank;
-                heapKey[heapSize] = key;
-                siftUp(heapRank, heapKey, heapSize++);
-            } else if (rank < heapRank[0]) {
-                heapRank[0] = rank;
-                heapKey[0] = key;
-                siftDown(heapRank, heapKey, heapSize, 0);
             }
             i++;
         }
-        for (int end = heapSize - 1; end > 0; end--) {
-            long r = heapRank[0]; heapRank[0] = heapRank[end]; heapRank[end] = r;
-            long q = heapKey[0]; heapKey[0] = heapKey[end]; heapKey[end] = q;
-            siftDown(heapRank, heapKey, end, 0);
+        int count = scheduler.finishQueue();
+        for (int i = 0; i < count; i++) {
+            long key = scheduler.selected(i);
+            queue.remove(key);
+            if (!rebuilding && (!desired.contains(key) || resident.containsKey(key)
+                    || empty.contains(key) || inFlight.containsKey(key) || completedDirtyGroup.containsKey(key))) {
+                clearQueuedGroup(key, true);
+                continue;
+            }
+            // A window edge can remain blocked for many frames without needing any meshing resources.
+            if (dispatch == null) dispatch = dispatchContext(ctx, level);
+            dispatchSectionBuild(dispatch, key, sectionX(key), sectionY(key), sectionZ(key));
         }
-        int dispatched = 0;
-        for (int i = 0; i < heapSize && remaining > 0; i++) {
-            long key = heapKey[i];
-            SectionGeom g = resident.get(key);
-            queuedReextract.remove(key);
-            removeUnsorted(reextract, reextract.indexOf(key));
-            dispatchSectionBuild(dispatch, key, g.sx >> 4, g.sy >> 4, g.sz >> 4);
-            remaining--;
-            dispatched++;
-        }
-        return dispatched;
-    }
-
-    private static long distanceRank(long key, int pcx, int psy, int pcz) {
-        int dx = sectionX(key) - pcx;
-        int dz = sectionZ(key) - pcz;
-        long colDist2 = (long) dx * dx + (long) dz * dz;
-        long dy = Math.min(0xFFFF, Math.abs(sectionY(key) - psy));
-        return (colDist2 << 16) | dy;
-    }
-
-    private static void removeUnsorted(LongArrayList queue, int index) {
-        int last = queue.size() - 1;
-        if (index != last) {
-            queue.set(index, queue.getLong(last));
-        }
-        queue.removeLong(last);
+        return dispatch;
     }
 
     /** Snapshot one section and dispatch its complete worker → GPU build lifecycle. */
@@ -1347,16 +1300,11 @@ public final class RtTerrain {
             }
             if (dirtyGroup != NO_DIRTY_GROUP && dirtyGroups.containsKey(dirtyGroup)) {
                 DirtyGroup group = dirtyGroups.get(dirtyGroup);
+                group.completedKeys.add(task.key);
+                completedDirtyGroup.put(task.key, dirtyGroup);
                 if (built == null) {
-                    SectionGeom prev = resident.get(task.key);
-                    if (prev != null) {
-                        group.removed.add(prev);
-                    } else {
-                        group.restoreEmptyKeys.add(task.key);
-                    }
                     group.emptyKeys.add(task.key);
                 } else {
-                    empty.remove(task.key);
                     group.prepared.add(built);
                 }
                 completeDirtyGroupMember(group, prepared, removed);
@@ -1392,10 +1340,24 @@ public final class RtTerrain {
             return;
         }
         dirtyGroups.remove(group.id);
-        prepared.addAll(group.prepared);
-        removed.addAll(group.removed);
+        for (LongIterator it = group.completedKeys.iterator(); it.hasNext(); ) {
+            long key = it.nextLong();
+            if (completedDirtyGroup.get(key) == group.id) {
+                completedDirtyGroup.remove(key);
+            }
+        }
+        for (PreparedSection ps : group.prepared) {
+            empty.remove(ps.key());
+            prepared.add(ps);
+        }
         for (LongIterator it = group.emptyKeys.iterator(); it.hasNext(); ) {
-            empty.add(it.nextLong());
+            long key = it.nextLong();
+            if (!desired.contains(key)) continue;
+            SectionGeom prev = resident.remove(key);
+            if (prev != null) {
+                removed.add(prev);
+            }
+            empty.add(key);
         }
     }
 
@@ -1407,12 +1369,6 @@ public final class RtTerrain {
         for (PreparedSection ps : group.prepared) {
             destroyPreparedSection(ps);
         }
-        for (LongIterator it = group.restoreEmptyKeys.iterator(); it.hasNext(); ) {
-            long key = it.nextLong();
-            if (desired.contains(key) && !resident.containsKey(key) && !inFlight.containsKey(key) && !isQueuedAnywhere(key)) {
-                empty.add(key);
-            }
-        }
         for (LongIterator it = group.keys.iterator(); it.hasNext(); ) {
             long key = it.nextLong();
             if (queuedDirtyGroup.get(key) == groupId) {
@@ -1421,11 +1377,29 @@ public final class RtTerrain {
             if (inFlightDirtyGroup.get(key) == groupId) {
                 inFlightDirtyGroup.remove(key);
             }
+            if (completedDirtyGroup.get(key) == groupId) {
+                completedDirtyGroup.remove(key);
+            }
+        }
+        // Members that already completed inside this canceled group had their results discarded; re-queue
+        // any still-desired member that is not already queued or in flight so its block edit is not lost.
+        for (LongIterator it = group.completedKeys.iterator(); it.hasNext(); ) {
+            long key = it.nextLong();
+            if (!desired.contains(key) || inFlight.containsKey(key) || isQueuedAnywhere(key)) {
+                continue;
+            }
+            if (resident.containsKey(key)) {
+                reextract.add(key);
+            } else {
+                empty.remove(key);
+                enqueueMissing(key, NO_DIRTY_GROUP);
+            }
         }
     }
 
     private void cancelAllDirtyGroups() {
         if (dirtyGroups.isEmpty()) {
+            completedDirtyGroup.clear();
             return;
         }
         for (DirtyGroup group : dirtyGroups.values()) {
@@ -1436,14 +1410,20 @@ public final class RtTerrain {
         dirtyGroups.clear();
         queuedDirtyGroup.clear();
         inFlightDirtyGroup.clear();
+        completedDirtyGroup.clear();
     }
 
     private void destroyPreparedSection(PreparedSection ps) {
         RtContext ctx = RtContext.currentOrNull();
         if (ctx == null) {
             RtSectionBuilder.destroy(ps);
-        } else {
+            return;
+        }
+        try {
             ctx.gpuExecutor().retireUnpublished(() -> RtSectionBuilder.destroy(ps));
+        } catch (IllegalStateException ignored) {
+            // The GPU executor has already failed or stopped; this unpublished section has no live GPU readers.
+            RtSectionBuilder.destroy(ps);
         }
     }
 
@@ -1460,10 +1440,9 @@ public final class RtTerrain {
     private static final class DirtyGroup {
         final long id;
         final LongArrayList keys;
+        final LongArrayList completedKeys = new LongArrayList();
         final ArrayList<PreparedSection> prepared = new ArrayList<>();
-        final ArrayList<SectionGeom> removed = new ArrayList<>();
         final LongArrayList emptyKeys = new LongArrayList();
-        final LongArrayList restoreEmptyKeys = new LongArrayList();
         int remaining;
 
         DirtyGroup(long id, int remaining, LongArrayList keys) {
@@ -1501,10 +1480,17 @@ public final class RtTerrain {
     }
 
     private boolean shouldRebase(int rbx, int rby, int rbz) {
-        return !ready || table.buffer == null || table.instances == null
-                || Math.abs(rbx - blockX) > rebaseDistanceBlocks()
-                || Math.abs(rby - blockY) > rebaseDistanceBlocks()
-                || Math.abs(rbz - blockZ) > rebaseDistanceBlocks();
+        return shouldRebase(ready, table.buffer != null && table.instances != null,
+                blockX, blockY, blockZ, rbx, rby, rbz, rebaseDistanceBlocks());
+    }
+
+    static boolean shouldRebase(boolean ready, boolean tableReady,
+                                int blockX, int blockY, int blockZ,
+                                int rbx, int rby, int rbz, int rebaseDistance) {
+        return !ready || !tableReady
+                || Math.abs(rbx - blockX) > rebaseDistance
+                || Math.abs(rby - blockY) > rebaseDistance
+                || Math.abs(rbz - blockZ) > rebaseDistance;
     }
 
     private void applyBuildChanges(RtContext ctx, List<PreparedSection> prepared, List<SectionGeom> removed,
@@ -1588,18 +1574,16 @@ public final class RtTerrain {
             published.clear();
             // The instance list + slot registry were just reset, but evicted geometry can still be waiting
             // in the `removed` accumulator (window sync runs while a build is in flight — e.g. a respawn
-            // evicts everything at once) or in a dirty group's removed list. Their instanceIndex/slot point
-            // into the cleared lists; neutralize them so the eventual removePublishedSection is a no-op
-            // (their buffers are still retired normally when the accumulator is consumed).
+            // evicts everything at once). Their instanceIndex/slot point into the cleared lists; neutralize
+            // them so the eventual removePublishedSection is a no-op (their buffers are still retired normally).
             for (SectionGeom g : this.removed) {
                 g.instanceIndex = -1;
                 g.slot = -1;
             }
-            for (DirtyGroup group : dirtyGroups.values()) {
-                for (SectionGeom g : group.removed) {
-                    g.instanceIndex = -1;
-                    g.slot = -1;
-                }
+            if (rebase) {
+                blockX = rbx;
+                blockY = rby;
+                blockZ = rbz;
             }
             // Zero resident sections (e.g. every section just evicted on a respawn) is a transient
             // streaming state, not "no world" — keep tracing (sky/entities only) instead of handing the
@@ -1702,6 +1686,7 @@ public final class RtTerrain {
         }
         inFlight.clear();
         inFlightDirtyGroup.clear();
+        completedDirtyGroup.clear();
         if (failure != null) {
             throw new RuntimeException("RT terrain worker/build failed during teardown", failure);
         }
@@ -1728,19 +1713,21 @@ public final class RtTerrain {
         snapshots.clear();
         synchronized (dirtyLock) {
             dirty.clear(); // any pending re-extract keys refer to the old world/coords — drop them
+            dirtyChunkReplaces.clear();
+            dirtyBiomeReplaces.clear();
             dirtyEvents.clear();
             dirtyPending = false;
         }
         dirtyDrain.clear();
+        dirtyChunkReplaceDrain.clear();
+        dirtyBiomeReplaceDrain.clear();
         dirtyEventDrain.clear();
         desired.clear();
         desiredColumns.clear();
         loadedColumns.clear();
         missing.clear();
-        missingIndex.clear();
         queuedDirtyGroup.clear();
         reextract.clear();
-        queuedReextract.clear();
         windowValid = false;
         lightGrid.destroyAfterDeviceIdle();
         lightSections.clear();
@@ -1829,19 +1816,21 @@ public final class RtTerrain {
         snapshots.clear();
         synchronized (dirtyLock) {
             dirty.clear();
+            dirtyChunkReplaces.clear();
+            dirtyBiomeReplaces.clear();
             dirtyEvents.clear();
             dirtyPending = false;
         }
         dirtyDrain.clear();
+        dirtyChunkReplaceDrain.clear();
+        dirtyBiomeReplaceDrain.clear();
         dirtyEventDrain.clear();
         desired.clear();
         desiredColumns.clear();
         loadedColumns.clear();
         missing.clear();
-        missingIndex.clear();
         queuedDirtyGroup.clear();
         reextract.clear();
-        queuedReextract.clear();
         empty.clear();
         published.clear();
         windowValid = false;
@@ -1869,6 +1858,14 @@ public final class RtTerrain {
             ctx.gpuExecutor().retireUnpublished(() -> destroyDetachedPrepared(oldPrepared));
         }
 
+        // Sync the rebase origin to the player's current block immediately so entities, particles,
+        // dynamic lights, and camera offsets stay near zero while the new window streams in.
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) {
+            blockX = mc.player.getBlockX();
+            blockY = mc.player.getBlockY();
+            blockZ = mc.player.getBlockZ();
+        }
         // Keep the RT seam alive as an empty world while the new desired window begins filling.
         ensureEmptyTableReady(ctx);
     }
@@ -1920,15 +1917,15 @@ public final class RtTerrain {
         return (scx & 0x3FFFFFFL) | ((scz & 0x3FFFFFFL) << 26) | ((scy & 0xFFFL) << 52);
     }
 
-    private static int sectionX(long key) {
+    static int sectionX(long key) {
         return (int) (key << 38 >> 38);
     }
 
-    private static int sectionZ(long key) {
+    static int sectionZ(long key) {
         return (int) (key << 12 >> 38);
     }
 
-    private static int sectionY(long key) {
+    static int sectionY(long key) {
         return (int) (key >> 52);
     }
 

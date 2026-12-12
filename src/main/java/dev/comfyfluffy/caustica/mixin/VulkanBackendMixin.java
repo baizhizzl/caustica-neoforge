@@ -6,6 +6,7 @@ import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.renderpearl.api.device.GpuDebugOptions;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanBackend;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanFeatureSets;
 import com.mojang.renderpearl.backend.vulkan.VulkanPhysicalDevice;
 import com.mojang.renderpearl.backend.vulkan.init.FeatureSet;
@@ -110,11 +111,14 @@ public abstract class VulkanBackendMixin {
     }
 
     @Inject(method = "createDevice(Lcom/mojang/renderpearl/api/device/GpuDebugOptions;)Lcom/mojang/renderpearl/api/device/GpuDevice;",
-            at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/backend/vulkan/VulkanBackend;createVma(Lorg/lwjgl/vulkan/VkDevice;)J"))
-    private void caustica$probeDevice(GpuDebugOptions options, CallbackInfoReturnable<GpuDevice> cir,
-            @Local VkDevice device) {
-        VulkanDiagnostics.probe(device);
-        RtDeviceBringup.probe(device);
+            at = @At("RETURN"))
+    private void caustica$probeDevice(GpuDebugOptions options, CallbackInfoReturnable<GpuDevice> cir) {
+        if (cir.getReturnValue() instanceof GpuDeviceAccessor accessor
+                && accessor.caustica$getBackend() instanceof VulkanDevice vulkanDevice) {
+            VkDevice device = vulkanDevice.vkDevice();
+            VulkanDiagnostics.probe(device);
+            RtDeviceBringup.probe(device);
+        }
     }
 
     @Inject(method = "createDevice(Lcom/mojang/renderpearl/backend/vulkan/init/FeatureSet;Lcom/mojang/renderpearl/backend/vulkan/VulkanPhysicalDevice;)Lorg/lwjgl/vulkan/VkDevice;",

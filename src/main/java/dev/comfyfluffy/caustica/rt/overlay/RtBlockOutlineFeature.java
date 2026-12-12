@@ -180,37 +180,45 @@ final class RtBlockOutlineFeature implements RtOverlayFeature {
 
     private void ensureResources(RtContext ctx, int width, int height) {
         this.ctxRef = ctx;
-        if (pipeline == null) {
+        if (accelSet == null) {
             accelSet = RtOverlayPipelines.accelStructureSet(ctx, VK10.VK_SHADER_STAGE_FRAGMENT_BIT, "block outline");
+        }
+        if (pipeline == null) {
             pipeline = new RtOverlayPipelines.Spec("block_outline/vertex.vert.spv", "block_outline/fragment.frag.spv")
                     .vertex(RtOverlayPipelines.VertexFormat.POSITION)
                     .topology(VK10.VK_PRIMITIVE_TOPOLOGY_LINE_LIST)
-                    // NONE (straight write), not ALPHA: ALPHA's blend factors (srcAlpha=ZERO, dstAlpha=ONE)
-                    // preserve the DESTINATION's alpha, which was fine composited straight onto opaque `main`
-                    // (only RGB mattered) but is wrong now that this pass writes into a transparent scratch
-                    // mask whose alpha IS the coverage signal the composite pass reads — ALPHA here would
-                    // leave every resolved pixel's alpha stuck at the clear value (0), invisible outline.
+                    // NONE writes the resolved mask's alpha coverage directly for the downstream composite pass.
                     .blend(RtOverlayPipelines.Blend.NONE)
                     .attachment(RtWorldOverlay.TARGET_FORMAT)
                     .samples(RtDeviceBringup.overlayMsaaSamples())
                     .push(PUSH_BYTES, VK10.VK_SHADER_STAGE_VERTEX_BIT | VK10.VK_SHADER_STAGE_FRAGMENT_BIT)
                     .descriptorSetLayout(accelSet.layout)
                     .build(ctx, "block outline");
+        }
+        if (compositeSet == null) {
             compositeSet = RtOverlayPipelines.readOnlyImageSet(ctx, VK10.VK_SHADER_STAGE_FRAGMENT_BIT, "block outline composite");
+        }
+        if (compositePipeline == null) {
             compositePipeline = new RtOverlayPipelines.Spec("overlay_composite/vertex.vert.spv", "overlay_composite/passthrough.frag.spv")
                     .blend(RtOverlayPipelines.Blend.ALPHA)
                     .attachment(RtWorldOverlay.TARGET_FORMAT)
                     .descriptorSetLayout(compositeSet.layout)
                     .build(ctx, "block outline composite");
         }
-        boolean resizeMsaa = msaaImage == null || msaaImage.width != width || msaaImage.height != height;
+        boolean useMsaa = RtDeviceBringup.overlayMsaaSamples() != VK10.VK_SAMPLE_COUNT_1_BIT;
+        boolean resizeMsaa = useMsaa && (msaaImage == null || msaaImage.width != width || msaaImage.height != height);
         boolean resizeMask = resolvedMask == null || resolvedMask.width != width || resolvedMask.height != height;
-        if ((resizeMsaa && msaaImage != null) || (resizeMask && resolvedMask != null)) {
+        if ((resizeMsaa && msaaImage != null) || (!useMsaa && msaaImage != null) || (resizeMask && resolvedMask != null)) {
             ctx.waitIdle();
+        }
+        if (!useMsaa && msaaImage != null) {
+            msaaImage.destroy();
+            msaaImage = null;
         }
         if (resizeMsaa) {
             if (msaaImage != null) {
                 msaaImage.destroy();
+                msaaImage = null;
             }
             msaaImage = ctx.createTransientMsaaColorImage(width, height, RtWorldOverlay.TARGET_FORMAT,
                     RtDeviceBringup.overlayMsaaSamples(), "block outline msaa " + width + "x" + height);
@@ -218,6 +226,7 @@ final class RtBlockOutlineFeature implements RtOverlayFeature {
         if (resizeMask) {
             if (resolvedMask != null) {
                 resolvedMask.destroy();
+                resolvedMask = null;
             }
             resolvedMask = ctx.createStorageImage(width, height, RtWorldOverlay.TARGET_FORMAT,
                     "block outline resolved mask " + width + "x" + height, VK10.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
@@ -229,7 +238,11 @@ final class RtBlockOutlineFeature implements RtOverlayFeature {
     public void record(VkCommandBuffer cmd, long targetView, int width, int height) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctxRef, cmd, "block outline mask")) {
-                RtWorldOverlay.beginMsaaColorRendering(cmd, stack, msaaImage.view, resolvedMask.view, width, height);
+                if (msaaImage != null) {
+                    RtWorldOverlay.beginMsaaColorRendering(cmd, stack, msaaImage.view, resolvedMask.view, width, height);
+                } else {
+                    RtWorldOverlay.beginColorRendering(cmd, stack, resolvedMask.view, width, height, true);
+                }
                 try {
                     VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle);
                     VK10.vkCmdBindDescriptorSets(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout, 0,

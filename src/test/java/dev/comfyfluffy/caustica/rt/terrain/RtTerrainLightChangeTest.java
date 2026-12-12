@@ -94,6 +94,24 @@ final class RtTerrainLightChangeTest {
         assertEquals(1, table.instanceList.size());
     }
 
+    @Test
+    void shouldRebaseTriggersOnVerticalTravelAndUninitializedState() {
+        assertFalse(RtTerrain.shouldRebase(true, true, 0, 64, 0, 256, 320, -256, 256));
+        assertTrue(RtTerrain.shouldRebase(true, true, 0, 64, 0, 0, 321, 0, 256));
+        assertTrue(RtTerrain.shouldRebase(true, true, 0, 64, 0, 257, 64, 0, 256));
+        assertTrue(RtTerrain.shouldRebase(true, true, 0, 64, 0, 0, 64, -257, 256));
+        assertTrue(RtTerrain.shouldRebase(false, true, 0, 64, 0, 0, 64, 0, 256));
+        assertTrue(RtTerrain.shouldRebase(true, false, 0, 64, 0, 0, 64, 0, 256));
+    }
+
+    @Test
+    void dirtyGroupExcludesSectionsWithoutReadyNeighborChunks() {
+        assertTrue(RtTerrain.canGroupDirtySection(true, true, true));
+        assertFalse(RtTerrain.canGroupDirtySection(true, true, false));
+        assertFalse(RtTerrain.canGroupDirtySection(true, false, true));
+        assertFalse(RtTerrain.canGroupDirtySection(false, true, true));
+    }
+
     private static SectionGeom publishStub(RtSectionTable table,
                                            Long2ObjectOpenHashMap<SectionGeom> resident,
                                            LongOpenHashSet published,

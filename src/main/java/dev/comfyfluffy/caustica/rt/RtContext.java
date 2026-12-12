@@ -71,6 +71,7 @@ public final class RtContext {
     private final int accelerationStructureScratchAlignment;
     private final long updateAfterBindCombinedImageSamplerLimit;
     private long commandPool;
+    private boolean vmaDestroyed;
 
     private RtContext(VulkanDevice device, long vma, int handleSize, int baseAlign, int handleAlign,
                       int maxSbtStride, int scratchAlign, long updateAfterBindCombinedImageSamplerLimit) {
@@ -133,41 +134,46 @@ public final class RtContext {
                     .pVulkanFunctions(fns);
             PointerBuffer pVma = stack.mallocPointer(1);
             check(Vma.vmaCreateAllocator(aci, pVma), "vmaCreateAllocator(RT)");
+            long allocator = pVma.get(0);
+            try {
+                // RT pipeline limits for SBT layout.
+                VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtProps = VkPhysicalDeviceRayTracingPipelinePropertiesKHR
+                        .calloc(stack).sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR);
+                VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps =
+                        VkPhysicalDeviceAccelerationStructurePropertiesKHR.calloc(stack).sType$Default();
+                VkPhysicalDeviceDescriptorIndexingProperties descriptorProps =
+                        VkPhysicalDeviceDescriptorIndexingProperties.calloc(stack).sType$Default();
+                rtProps.pNext(asProps.address());
+                asProps.pNext(descriptorProps.address());
+                VkPhysicalDeviceProperties2 props2 = VkPhysicalDeviceProperties2.calloc(stack).sType$Default().pNext(rtProps.address());
+                VK12.vkGetPhysicalDeviceProperties2(phys, props2);
 
-            // RT pipeline limits for SBT layout.
-            VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtProps = VkPhysicalDeviceRayTracingPipelinePropertiesKHR
-                    .calloc(stack).sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR);
-            VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps =
-                    VkPhysicalDeviceAccelerationStructurePropertiesKHR.calloc(stack).sType$Default();
-            VkPhysicalDeviceDescriptorIndexingProperties descriptorProps =
-                    VkPhysicalDeviceDescriptorIndexingProperties.calloc(stack).sType$Default();
-            rtProps.pNext(asProps.address());
-            asProps.pNext(descriptorProps.address());
-            VkPhysicalDeviceProperties2 props2 = VkPhysicalDeviceProperties2.calloc(stack).sType$Default().pNext(rtProps.address());
-            VK12.vkGetPhysicalDeviceProperties2(phys, props2);
+                var limits = props2.properties().limits();
+                long combinedImageSamplerLimit = minUnsigned(
+                        limits.maxPerStageDescriptorSamplers(),
+                        limits.maxPerStageDescriptorSampledImages(),
+                        limits.maxDescriptorSetSamplers(),
+                        limits.maxDescriptorSetSampledImages(),
+                        descriptorProps.maxPerStageDescriptorUpdateAfterBindSamplers(),
+                        descriptorProps.maxPerStageDescriptorUpdateAfterBindSampledImages(),
+                        descriptorProps.maxDescriptorSetUpdateAfterBindSamplers(),
+                        descriptorProps.maxDescriptorSetUpdateAfterBindSampledImages(),
+                        descriptorProps.maxUpdateAfterBindDescriptorsInAllPools());
 
-            var limits = props2.properties().limits();
-            long combinedImageSamplerLimit = minUnsigned(
-                    limits.maxPerStageDescriptorSamplers(),
-                    limits.maxPerStageDescriptorSampledImages(),
-                    limits.maxDescriptorSetSamplers(),
-                    limits.maxDescriptorSetSampledImages(),
-                    descriptorProps.maxPerStageDescriptorUpdateAfterBindSamplers(),
-                    descriptorProps.maxPerStageDescriptorUpdateAfterBindSampledImages(),
-                    descriptorProps.maxDescriptorSetUpdateAfterBindSamplers(),
-                    descriptorProps.maxDescriptorSetUpdateAfterBindSampledImages(),
-                    descriptorProps.maxUpdateAfterBindDescriptorsInAllPools());
+                CausticaMod.LOGGER.info(
+                        "RT portability limits: SBT handleAlignment={}, baseAlignment={}, maxStride={}; "
+                                + "AS scratchAlignment={}; update-after-bind combined-sampler limit={}",
+                        rtProps.shaderGroupHandleAlignment(), rtProps.shaderGroupBaseAlignment(),
+                        Integer.toUnsignedLong(rtProps.maxShaderGroupStride()),
+                        asProps.minAccelerationStructureScratchOffsetAlignment(), combinedImageSamplerLimit);
 
-            CausticaMod.LOGGER.info(
-                    "RT portability limits: SBT handleAlignment={}, baseAlignment={}, maxStride={}; "
-                            + "AS scratchAlignment={}; update-after-bind combined-sampler limit={}",
-                    rtProps.shaderGroupHandleAlignment(), rtProps.shaderGroupBaseAlignment(),
-                    Integer.toUnsignedLong(rtProps.maxShaderGroupStride()),
-                    asProps.minAccelerationStructureScratchOffsetAlignment(), combinedImageSamplerLimit);
-
-            return new RtContext(device, pVma.get(0), rtProps.shaderGroupHandleSize(), rtProps.shaderGroupBaseAlignment(),
-                    rtProps.shaderGroupHandleAlignment(), rtProps.maxShaderGroupStride(),
-                    asProps.minAccelerationStructureScratchOffsetAlignment(), combinedImageSamplerLimit);
+                return new RtContext(device, allocator, rtProps.shaderGroupHandleSize(), rtProps.shaderGroupBaseAlignment(),
+                        rtProps.shaderGroupHandleAlignment(), rtProps.maxShaderGroupStride(),
+                        asProps.minAccelerationStructureScratchOffsetAlignment(), combinedImageSamplerLimit);
+            } catch (Throwable t) {
+                Vma.vmaDestroyAllocator(allocator);
+                throw t;
+            }
         }
     }
 
@@ -375,57 +381,81 @@ public final class RtContext {
     public RtImage createStorageImage(int width, int height, int format, String label, int extraUsage) {
         int usage = VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT
                 | VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT | extraUsage;
-        requireStorageImageSupport(width, height, format, usage, label);
-        long image;
-        long allocation;
-        long view;
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkImageCreateInfo ici = VkImageCreateInfo.calloc(stack).sType$Default()
-                    .imageType(VK10.VK_IMAGE_TYPE_2D).format(format)
-                    .mipLevels(1).arrayLayers(1).samples(VK10.VK_SAMPLE_COUNT_1_BIT).tiling(VK10.VK_IMAGE_TILING_OPTIMAL)
-                    // SAMPLED so DLSS-RR can read these as input textures (color + guide buffers);
-                    // STORAGE for raygen/compute writes; TRANSFER for the world-target copies.
-                    .usage(usage)
-                    .sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE).initialLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED);
-            ici.extent().set(width, height, 1);
-            VmaAllocationCreateInfo iaci = VmaAllocationCreateInfo.calloc(stack).usage(Vma.VMA_MEMORY_USAGE_AUTO);
-            LongBuffer pImage = stack.mallocLong(1);
-            PointerBuffer pAlloc = stack.mallocPointer(1);
-            check(Vma.vmaCreateImage(vma, ici, iaci, pImage, pAlloc, null), "vmaCreateImage");
-            image = pImage.get(0);
-            allocation = pAlloc.get(0);
-            RtDebugLabels.nameImage(this, image, label);
-
-            VkImageViewCreateInfo vci = VkImageViewCreateInfo.calloc(stack).sType$Default()
-                    .image(image).viewType(VK10.VK_IMAGE_VIEW_TYPE_2D).format(format);
-            vci.subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).levelCount(1).layerCount(1);
-            LongBuffer pView = stack.mallocLong(1);
-            check(VK10.vkCreateImageView(vk, vci, null, pView), "vkCreateImageView");
-            view = pView.get(0);
-            RtDebugLabels.nameImageView(this, view, label + " view");
+        RtImage result = allocateStorageImage(vk, vma, width, height, format, usage, label);
+        try {
+            RtDebugLabels.nameImage(this, result.image, label);
+            RtDebugLabels.nameImageView(this, result.view, label + " view");
+            submitSync(cmd -> {
+                try (MemoryStack stack = MemoryStack.stackPush(); RtDebugLabels.Scope ignored = RtDebugLabels.scope(this, cmd, "init " + label)) {
+                    VkImageMemoryBarrier.Buffer b = VkImageMemoryBarrier.calloc(1, stack);
+                    b.get(0).sType$Default().oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED).newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
+                            .srcAccessMask(0).dstAccessMask(VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT
+                                    | VK10.VK_ACCESS_TRANSFER_READ_BIT | VK10.VK_ACCESS_TRANSFER_WRITE_BIT)
+                            .srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+                            .image(result.image);
+                    b.get(0).subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).levelCount(1).layerCount(1);
+                    VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                            0, null, null, b);
+                }
+            });
+            return result;
+        } catch (Throwable t) {
+            result.destroy();
+            throw t;
         }
-        long imageFinal = image;
-        submitSync(cmd -> {
-            try (MemoryStack stack = MemoryStack.stackPush(); RtDebugLabels.Scope ignored = RtDebugLabels.scope(this, cmd, "init " + label)) {
-                VkImageMemoryBarrier.Buffer b = VkImageMemoryBarrier.calloc(1, stack);
-                b.get(0).sType$Default().oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED).newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
-                        .srcAccessMask(0).dstAccessMask(VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT
-                                | VK10.VK_ACCESS_TRANSFER_READ_BIT | VK10.VK_ACCESS_TRANSFER_WRITE_BIT)
-                        .srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-                        .image(imageFinal);
-                b.get(0).subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).levelCount(1).layerCount(1);
-                VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                        0, null, null, b);
-            }
-        });
-        return new RtImage(vma, vk, image, allocation, view, width, height);
     }
 
-    private void requireStorageImageSupport(int width, int height, int format, int usage, String label) {
+    /** Caller owns the initial UNDEFINED layout transition and the allocator lifetime. */
+    static RtImage allocateStorageImage(VkDevice vk, long vma, int width, int height, int format,
+                                        int usage, String label) {
+        requireStorageImageSupport(vk, width, height, format, usage, label);
+        long image = 0L;
+        long allocation = 0L;
+        long view = 0L;
+        try {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                VkImageCreateInfo ici = VkImageCreateInfo.calloc(stack).sType$Default()
+                        .imageType(VK10.VK_IMAGE_TYPE_2D).format(format)
+                        .mipLevels(1).arrayLayers(1).samples(VK10.VK_SAMPLE_COUNT_1_BIT).tiling(VK10.VK_IMAGE_TILING_OPTIMAL)
+                        // SAMPLED so DLSS-RR can read these as input textures (color + guide buffers);
+                        // STORAGE for raygen/compute writes; TRANSFER for the world-target copies.
+                        .usage(usage)
+                        .sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE).initialLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED);
+                ici.extent().set(width, height, 1);
+                VmaAllocationCreateInfo iaci = VmaAllocationCreateInfo.calloc(stack).usage(Vma.VMA_MEMORY_USAGE_AUTO);
+                LongBuffer pImage = stack.mallocLong(1);
+                PointerBuffer pAlloc = stack.mallocPointer(1);
+                check(Vma.vmaCreateImage(vma, ici, iaci, pImage, pAlloc, null), "vmaCreateImage");
+                image = pImage.get(0);
+                allocation = pAlloc.get(0);
+
+                VkImageViewCreateInfo vci = VkImageViewCreateInfo.calloc(stack).sType$Default()
+                        .image(image).viewType(VK10.VK_IMAGE_VIEW_TYPE_2D).format(format);
+                vci.subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).levelCount(1).layerCount(1);
+                LongBuffer pView = stack.mallocLong(1);
+                check(VK10.vkCreateImageView(vk, vci, null, pView), "vkCreateImageView");
+                view = pView.get(0);
+            }
+            return new RtImage(vma, vk, image, allocation, view, width, height);
+        } catch (Throwable t) {
+            if (view != 0L) {
+                VK10.vkDestroyImageView(vk, view, null);
+            }
+            if (image != 0L) {
+                Vma.vmaDestroyImage(vma, image, allocation);
+            }
+            throw t;
+        }
+    }
+
+    private static void requireStorageImageSupport(VkDevice vk, int width, int height, int format, int usage, String label) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkFormatProperties formatProperties = VkFormatProperties.calloc(stack);
             VK10.vkGetPhysicalDeviceFormatProperties(vk.getPhysicalDevice(), format, formatProperties);
-            int required = VK10.VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK10.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+            int required = VK10.VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+            if ((usage & VK10.VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
+                required |= VK10.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+            }
             if ((usage & VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0) {
                 required |= VK11.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
             }
@@ -466,46 +496,56 @@ public final class RtContext {
      * often-unsupported device limit). Kept in {@code GENERAL} layout like every other image here.
      */
     public RtImage createTransientMsaaColorImage(int width, int height, int format, int samples, String label) {
-        long image;
-        long allocation;
-        long view;
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkImageCreateInfo ici = VkImageCreateInfo.calloc(stack).sType$Default()
-                    .imageType(VK10.VK_IMAGE_TYPE_2D).format(format)
-                    .mipLevels(1).arrayLayers(1).samples(samples).tiling(VK10.VK_IMAGE_TILING_OPTIMAL)
-                    .usage(VK10.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK10.VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)
-                    .sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE).initialLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED);
-            ici.extent().set(width, height, 1);
-            VmaAllocationCreateInfo iaci = VmaAllocationCreateInfo.calloc(stack).usage(Vma.VMA_MEMORY_USAGE_AUTO);
-            LongBuffer pImage = stack.mallocLong(1);
-            PointerBuffer pAlloc = stack.mallocPointer(1);
-            check(Vma.vmaCreateImage(vma, ici, iaci, pImage, pAlloc, null), "vmaCreateImage");
-            image = pImage.get(0);
-            allocation = pAlloc.get(0);
-            RtDebugLabels.nameImage(this, image, label);
+        long image = 0L;
+        long allocation = 0L;
+        long view = 0L;
+        try {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                VkImageCreateInfo ici = VkImageCreateInfo.calloc(stack).sType$Default()
+                        .imageType(VK10.VK_IMAGE_TYPE_2D).format(format)
+                        .mipLevels(1).arrayLayers(1).samples(samples).tiling(VK10.VK_IMAGE_TILING_OPTIMAL)
+                        .usage(VK10.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK10.VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)
+                        .sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE).initialLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED);
+                ici.extent().set(width, height, 1);
+                VmaAllocationCreateInfo iaci = VmaAllocationCreateInfo.calloc(stack).usage(Vma.VMA_MEMORY_USAGE_AUTO);
+                LongBuffer pImage = stack.mallocLong(1);
+                PointerBuffer pAlloc = stack.mallocPointer(1);
+                check(Vma.vmaCreateImage(vma, ici, iaci, pImage, pAlloc, null), "vmaCreateImage");
+                image = pImage.get(0);
+                allocation = pAlloc.get(0);
+                RtDebugLabels.nameImage(this, image, label);
 
-            VkImageViewCreateInfo vci = VkImageViewCreateInfo.calloc(stack).sType$Default()
-                    .image(image).viewType(VK10.VK_IMAGE_VIEW_TYPE_2D).format(format);
-            vci.subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).levelCount(1).layerCount(1);
-            LongBuffer pView = stack.mallocLong(1);
-            check(VK10.vkCreateImageView(vk, vci, null, pView), "vkCreateImageView");
-            view = pView.get(0);
-            RtDebugLabels.nameImageView(this, view, label + " view");
-        }
-        long imageFinal = image;
-        submitSync(cmd -> {
-            try (MemoryStack stack = MemoryStack.stackPush(); RtDebugLabels.Scope ignored = RtDebugLabels.scope(this, cmd, "init " + label)) {
-                VkImageMemoryBarrier.Buffer b = VkImageMemoryBarrier.calloc(1, stack);
-                b.get(0).sType$Default().oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED).newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
-                        .srcAccessMask(0).dstAccessMask(VK10.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
-                        .srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-                        .image(imageFinal);
-                b.get(0).subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).levelCount(1).layerCount(1);
-                VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        0, null, null, b);
+                VkImageViewCreateInfo vci = VkImageViewCreateInfo.calloc(stack).sType$Default()
+                        .image(image).viewType(VK10.VK_IMAGE_VIEW_TYPE_2D).format(format);
+                vci.subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).levelCount(1).layerCount(1);
+                LongBuffer pView = stack.mallocLong(1);
+                check(VK10.vkCreateImageView(vk, vci, null, pView), "vkCreateImageView");
+                view = pView.get(0);
+                RtDebugLabels.nameImageView(this, view, label + " view");
             }
-        });
-        return new RtImage(vma, vk, image, allocation, view, width, height);
+            long imageFinal = image;
+            submitSync(cmd -> {
+                try (MemoryStack stack = MemoryStack.stackPush(); RtDebugLabels.Scope ignored = RtDebugLabels.scope(this, cmd, "init " + label)) {
+                    VkImageMemoryBarrier.Buffer b = VkImageMemoryBarrier.calloc(1, stack);
+                    b.get(0).sType$Default().oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED).newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
+                            .srcAccessMask(0).dstAccessMask(VK10.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+                            .srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+                            .image(imageFinal);
+                    b.get(0).subresourceRange().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).levelCount(1).layerCount(1);
+                    VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            0, null, null, b);
+                }
+            });
+            return new RtImage(vma, vk, image, allocation, view, width, height);
+        } catch (Throwable t) {
+            if (view != 0L) {
+                VK10.vkDestroyImageView(vk, view, null);
+            }
+            if (image != 0L) {
+                Vma.vmaDestroyImage(vma, image, allocation);
+            }
+            throw t;
+        }
     }
 
     /**
@@ -515,12 +555,16 @@ public final class RtContext {
      */
     public synchronized void submitSync(Consumer<VkCommandBuffer> record) {
         ensurePool();
+        VkCommandBuffer cmd = null;
+        long fence = 0L;
+        boolean submitted = false;
+        boolean completed = false;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkCommandBufferAllocateInfo ai = VkCommandBufferAllocateInfo.calloc(stack).sType$Default()
                     .commandPool(commandPool).level(VK10.VK_COMMAND_BUFFER_LEVEL_PRIMARY).commandBufferCount(1);
             PointerBuffer pCmd = stack.mallocPointer(1);
             check(VK10.vkAllocateCommandBuffers(vk, ai, pCmd), "vkAllocateCommandBuffers");
-            VkCommandBuffer cmd = new VkCommandBuffer(pCmd.get(0), vk);
+            cmd = new VkCommandBuffer(pCmd.get(0), vk);
             RtDebugLabels.name(this, VK10.VK_OBJECT_TYPE_COMMAND_BUFFER, cmd.address(), "submitSync command buffer");
 
             VkCommandBufferBeginInfo bi = VkCommandBufferBeginInfo.calloc(stack).sType$Default()
@@ -532,15 +576,37 @@ public final class RtContext {
             VkFenceCreateInfo fci = VkFenceCreateInfo.calloc(stack).sType$Default();
             LongBuffer pFence = stack.mallocLong(1);
             check(VK10.vkCreateFence(vk, fci, null, pFence), "vkCreateFence");
-            long fence = pFence.get(0);
+            fence = pFence.get(0);
             RtDebugLabels.name(this, VK10.VK_OBJECT_TYPE_FENCE, fence, "submitSync fence");
 
             VkSubmitInfo si = VkSubmitInfo.calloc(stack).sType$Default().pCommandBuffers(stack.pointers(cmd));
-            check(VK10.vkQueueSubmit(graphicsQueue.vkQueue(), si, fence), "vkQueueSubmit");
+            synchronized (deviceQueueHostLock) {
+                check(VK10.vkQueueSubmit(graphicsQueue.vkQueue(), si, fence), "vkQueueSubmit");
+            }
+            submitted = true;
             check(VK10.vkWaitForFences(vk, pFence, true, Long.MAX_VALUE), "vkWaitForFences");
+            completed = true;
+        } finally {
+            if (!submitted || completed) {
+                if (fence != 0L) {
+                    VK10.vkDestroyFence(vk, fence, null);
+                }
+                if (cmd != null) {
+                    try (MemoryStack stack = MemoryStack.stackPush()) {
+                        VK10.vkFreeCommandBuffers(vk, commandPool, stack.pointers(cmd));
+                    }
+                }
+            }
+        }
+    }
 
-            VK10.vkDestroyFence(vk, fence, null);
-            VK10.vkFreeCommandBuffers(vk, commandPool, pCmd);
+    /** Surface resources can outlive the RT allocator and its compute queue. */
+    public static void waitIdle(VkDevice device) {
+        RtContext current = currentOrNull();
+        if (current != null && current.vk == device) {
+            current.waitIdle();
+        } else {
+            check(VK10.vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
         }
     }
 
@@ -552,16 +618,50 @@ public final class RtContext {
     }
 
     public void destroy() {
-        gpuExecutor.shutdown();
-        if (commandPool != 0L) {
-            VK10.vkDestroyCommandPool(vk, commandPool, null);
-            commandPool = 0L;
+        Throwable failure = null;
+        try {
+            gpuExecutor.shutdown();
+        } catch (Throwable t) {
+            failure = t;
+        } finally {
+            try {
+                if (commandPool != 0L) {
+                    VK10.vkDestroyCommandPool(vk, commandPool, null);
+                    commandPool = 0L;
+                }
+            } catch (Throwable t) {
+                if (failure == null) {
+                    failure = t;
+                } else {
+                    failure.addSuppressed(t);
+                }
+            }
+            try {
+                if (vma != 0L && !vmaDestroyed) {
+                    vmaDestroyed = true;
+                    Vma.vmaDestroyAllocator(vma);
+                }
+            } catch (Throwable t) {
+                if (failure == null) {
+                    failure = t;
+                } else {
+                    failure.addSuppressed(t);
+                }
+            }
+            if (instance == this) {
+                instance = null;
+            }
+            unavailable = false;
         }
-        if (vma != 0L) {
-            Vma.vmaDestroyAllocator(vma);
+        if (failure != null) {
+            if (failure instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (failure instanceof Error error) {
+                throw error;
+            }
+            throw new IllegalStateException("RT context teardown failed", failure);
         }
-        instance = null;
-        unavailable = false;
     }
 
     private void ensurePool() {

@@ -76,7 +76,8 @@ public final class VulkanDiagnostics {
     private static volatile String lastCausticaQueueLabel;
     private static int memoryHeapCount;
     private static boolean startupLogged;
-    private static boolean instanceLayersLogged;
+    private static boolean loaderLayersLogged;
+    private static String lastLoggedRequestedInstanceLayers;
 
     private record FaultSupport(boolean fault, boolean vendorBinary) {
     }
@@ -91,40 +92,8 @@ public final class VulkanDiagnostics {
     private VulkanDiagnostics() {
     }
 
-    /** Log loader-visible layers and the explicit layer list passed to {@code vkCreateInstance}. */
+    /** Log loader-visible layers once and the explicit layer list passed to {@code vkCreateInstance} whenever it changes. */
     public static synchronized void logInstanceLayers(VkInstanceCreateInfo createInfo) {
-        if (instanceLayersLogged) {
-            return;
-        }
-        instanceLayersLogged = true;
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            java.nio.IntBuffer count = stack.callocInt(1);
-            int result = VK10.vkEnumerateInstanceLayerProperties(count, null);
-            if (result != VK10.VK_SUCCESS) {
-                CausticaMod.LOGGER.warn("vkEnumerateInstanceLayerProperties(count) failed: {}", result);
-            } else {
-                VkLayerProperties.Buffer layers = VkLayerProperties.calloc(count.get(0), stack);
-                result = VK10.vkEnumerateInstanceLayerProperties(count, layers);
-                if (result != VK10.VK_SUCCESS && result != VK10.VK_INCOMPLETE) {
-                    CausticaMod.LOGGER.warn("vkEnumerateInstanceLayerProperties(data) failed: {}", result);
-                } else {
-                    int layerCount = Math.min(count.get(0), layers.capacity());
-                    CausticaMod.LOGGER.info("Vulkan loader-visible instance layers ({}):", layerCount);
-                    for (int i = 0; i < layerCount; i++) {
-                        VkLayerProperties layer = layers.get(i);
-                        CausticaMod.LOGGER.info(
-                                "Vulkan instance layer[{}]: name='{}', spec={}, implementation={} (0x{}), description='{}'",
-                                i, layer.layerNameString(), version(layer.specVersion()),
-                                Integer.toUnsignedLong(layer.implementationVersion()),
-                                Integer.toUnsignedString(layer.implementationVersion(), 16),
-                                layer.descriptionString());
-                    }
-                }
-            }
-        } catch (Throwable t) {
-            CausticaMod.LOGGER.warn("Failed to enumerate Vulkan instance layers", t);
-        }
-
         List<String> requested = new ArrayList<>();
         PointerBuffer names = createInfo.ppEnabledLayerNames();
         if (names != null) {
@@ -132,20 +101,73 @@ public final class VulkanDiagnostics {
                 requested.add(MemoryUtil.memUTF8(names.get(i)));
             }
         }
+        String requestedSummary = formatInstanceLayerSummary(requested);
+        if (!recordInstanceLayerSummary(requestedSummary)) {
+            return;
+        }
+
+        if (!loaderLayersLogged) {
+            loaderLayersLogged = true;
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                java.nio.IntBuffer count = stack.callocInt(1);
+                int result = VK10.vkEnumerateInstanceLayerProperties(count, null);
+                if (result != VK10.VK_SUCCESS) {
+                    CausticaMod.LOGGER.warn("vkEnumerateInstanceLayerProperties(count) failed: {}", result);
+                } else {
+                    VkLayerProperties.Buffer layers = VkLayerProperties.calloc(count.get(0), stack);
+                    result = VK10.vkEnumerateInstanceLayerProperties(count, layers);
+                    if (result != VK10.VK_SUCCESS && result != VK10.VK_INCOMPLETE) {
+                        CausticaMod.LOGGER.warn("vkEnumerateInstanceLayerProperties(data) failed: {}", result);
+                    } else {
+                        int layerCount = Math.min(count.get(0), layers.capacity());
+                        CausticaMod.LOGGER.info("Vulkan loader-visible instance layers ({}):", layerCount);
+                        for (int i = 0; i < layerCount; i++) {
+                            VkLayerProperties layer = layers.get(i);
+                            CausticaMod.LOGGER.info(
+                                    "Vulkan instance layer[{}]: name='{}', spec={}, implementation={} (0x{}), description='{}'",
+                                    i, layer.layerNameString(), version(layer.specVersion()),
+                                    Integer.toUnsignedLong(layer.implementationVersion()),
+                                    Integer.toUnsignedString(layer.implementationVersion(), 16),
+                                    layer.descriptionString());
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                CausticaMod.LOGGER.warn("Failed to enumerate Vulkan instance layers", t);
+            }
+
+            List<String> loaderEnvironment = new ArrayList<>();
+            for (String key : List.of("VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE", "VK_LOADER_LAYERS_DISABLE",
+                    "VK_LOADER_LAYERS_ALLOW", "VK_LOADER_DEBUG", "SteamAppId", "SteamGameId")) {
+                String value = System.getenv(key);
+                if (value != null && !value.isBlank()) {
+                    loaderEnvironment.add(key + "=" + value);
+                }
+            }
+            CausticaMod.LOGGER.info("Vulkan layer/overlay environment: {}",
+                    loaderEnvironment.isEmpty() ? "<none>" : loaderEnvironment);
+        }
+
         CausticaMod.LOGGER.info(
                 "Vulkan application-requested instance layers ({}): {} (implicit loader layers may still activate)",
-                requested.size(), requested.isEmpty() ? "<none>" : requested);
+                requested.size(), requestedSummary);
+    }
 
-        List<String> loaderEnvironment = new ArrayList<>();
-        for (String key : List.of("VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE", "VK_LOADER_LAYERS_DISABLE",
-                "VK_LOADER_LAYERS_ALLOW", "VK_LOADER_DEBUG", "SteamAppId", "SteamGameId")) {
-            String value = System.getenv(key);
-            if (value != null && !value.isBlank()) {
-                loaderEnvironment.add(key + "=" + value);
-            }
+    static String formatInstanceLayerSummary(List<String> requested) {
+        return requested.isEmpty() ? "<none>" : requested.toString();
+    }
+
+    static synchronized boolean recordInstanceLayerSummary(String summary) {
+        if (summary.equals(lastLoggedRequestedInstanceLayers)) {
+            return false;
         }
-        CausticaMod.LOGGER.info("Vulkan layer/overlay environment: {}",
-                loaderEnvironment.isEmpty() ? "<none>" : loaderEnvironment);
+        lastLoggedRequestedInstanceLayers = summary;
+        return true;
+    }
+
+    static synchronized void resetInstanceLayerLogStateForTest() {
+        loaderLayersLogged = false;
+        lastLoggedRequestedInstanceLayers = null;
     }
 
     /** Add device-fault only when both the extension and its required feature bit are supported. */

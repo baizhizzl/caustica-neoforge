@@ -39,7 +39,7 @@ public final class RtSdrPresentPipeline {
     private static final String SHADER_DIR = "/caustica/shaders/pipelines/sdr_present/";
     private static final int PUSH_BYTES = Float.BYTES; // float uiNits
 
-    private final RtContext ctx;
+    private final VkDevice vk;
     private final long descriptorSetLayout;
     private final long descriptorPool;
     private final long descriptorSet;
@@ -50,8 +50,8 @@ public final class RtSdrPresentPipeline {
     private long boundSampler;
     private boolean destroyed;
 
-    private RtSdrPresentPipeline(RtContext ctx, long dsl, long pool, long set, long layout, long pipeline) {
-        this.ctx = ctx;
+    private RtSdrPresentPipeline(VkDevice vk, long dsl, long pool, long set, long layout, long pipeline) {
+        this.vk = vk;
         this.descriptorSetLayout = dsl;
         this.descriptorPool = pool;
         this.descriptorSet = set;
@@ -59,8 +59,13 @@ public final class RtSdrPresentPipeline {
         this.pipeline = pipeline;
     }
 
-    public static RtSdrPresentPipeline create(RtContext ctx) {
-        VkDevice vk = ctx.vk();
+    public static RtSdrPresentPipeline create(VkDevice vk) {
+        RtContext ctx = RtContext.currentOrNull();
+        long dsl = 0L;
+        long pool = 0L;
+        long layout = 0L;
+        long module = 0L;
+        long pipeline = 0L;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkDescriptorSetLayoutBinding.Buffer binds = VkDescriptorSetLayoutBinding.calloc(PRESENT_BINDING_COUNT, stack);
             binds.get(PRESENT_OUTPUT).binding(PRESENT_OUTPUT).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
@@ -71,7 +76,7 @@ public final class RtSdrPresentPipeline {
             VkDescriptorSetLayoutCreateInfo dslci = VkDescriptorSetLayoutCreateInfo.calloc(stack).sType$Default().pBindings(binds);
             LongBuffer p = stack.mallocLong(1);
             check(VK10.vkCreateDescriptorSetLayout(vk, dslci, null, p), "vkCreateDescriptorSetLayout(sdr present)");
-            long dsl = p.get(0);
+            dsl = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, dsl, "sdr present descriptor set layout");
 
             VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(2, stack);
@@ -79,7 +84,7 @@ public final class RtSdrPresentPipeline {
             poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(1);
             VkDescriptorPoolCreateInfo dpci = VkDescriptorPoolCreateInfo.calloc(stack).sType$Default().maxSets(1).pPoolSizes(poolSizes);
             check(VK10.vkCreateDescriptorPool(vk, dpci, null, p), "vkCreateDescriptorPool(sdr present)");
-            long pool = p.get(0);
+            pool = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_DESCRIPTOR_POOL, pool, "sdr present descriptor pool");
 
             VkDescriptorSetAllocateInfo dsai = VkDescriptorSetAllocateInfo.calloc(stack).sType$Default()
@@ -94,10 +99,10 @@ public final class RtSdrPresentPipeline {
             VkPipelineLayoutCreateInfo plci = VkPipelineLayoutCreateInfo.calloc(stack).sType$Default()
                     .pSetLayouts(stack.longs(dsl)).pPushConstantRanges(pushRange);
             check(VK10.vkCreatePipelineLayout(vk, plci, null, p), "vkCreatePipelineLayout(sdr present)");
-            long layout = p.get(0);
+            layout = p.get(0);
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_PIPELINE_LAYOUT, layout, "sdr present pipeline layout");
 
-            long module = loadModule(vk, stack, "main.comp.spv");
+            module = loadModule(vk, stack, "main.comp.spv");
             RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_SHADER_MODULE, module, "sdr present shader module");
             VkPipelineShaderStageCreateInfo stage = VkPipelineShaderStageCreateInfo.calloc(stack).sType$Default()
                     .stage(VK10.VK_SHADER_STAGE_COMPUTE_BIT).module(module).pName(stack.UTF8("main"));
@@ -106,10 +111,18 @@ public final class RtSdrPresentPipeline {
             LongBuffer pPipeline = stack.mallocLong(1);
             check(VK10.vkCreateComputePipelines(vk, VK10.VK_NULL_HANDLE, cpci, null, pPipeline),
                     "vkCreateComputePipelines(sdr present)");
-            RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_PIPELINE, pPipeline.get(0), "sdr present compute pipeline");
-            VK10.vkDestroyShaderModule(vk, module, null);
+            pipeline = pPipeline.get(0);
+            RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_PIPELINE, pipeline, "sdr present compute pipeline");
 
-            return new RtSdrPresentPipeline(ctx, dsl, pool, set, layout, pPipeline.get(0));
+            return new RtSdrPresentPipeline(vk, dsl, pool, set, layout, pipeline);
+        } catch (Throwable t) {
+            if (pipeline != 0L) VK10.vkDestroyPipeline(vk, pipeline, null);
+            if (layout != 0L) VK10.vkDestroyPipelineLayout(vk, layout, null);
+            if (pool != 0L) VK10.vkDestroyDescriptorPool(vk, pool, null);
+            if (dsl != 0L) VK10.vkDestroyDescriptorSetLayout(vk, dsl, null);
+            throw t;
+        } finally {
+            if (module != 0L) VK10.vkDestroyShaderModule(vk, module, null);
         }
     }
 
@@ -117,6 +130,9 @@ public final class RtSdrPresentPipeline {
     public void setImages(long outImageView, long sdrImageView, long sampler) {
         if (boundOutView == outImageView && boundSdrView == sdrImageView && boundSampler == sampler) {
             return;
+        }
+        if (boundOutView != 0L) {
+            RtContext.waitIdle(vk);
         }
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkDescriptorImageInfo.Buffer outInfo = VkDescriptorImageInfo.calloc(1, stack);
@@ -129,7 +145,7 @@ public final class RtSdrPresentPipeline {
                     .descriptorCount(1).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).pImageInfo(outInfo);
             writes.get(PRESENT_SOURCE).sType$Default().dstSet(descriptorSet).dstBinding(PRESENT_SOURCE)
                     .descriptorCount(1).descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).pImageInfo(sdrInfo);
-            VK10.vkUpdateDescriptorSets(ctx.vk(), writes, null);
+            VK10.vkUpdateDescriptorSets(vk, writes, null);
         }
         boundOutView = outImageView;
         boundSdrView = sdrImageView;
@@ -137,7 +153,7 @@ public final class RtSdrPresentPipeline {
     }
 
     public void dispatch(VkCommandBuffer cmd, int width, int height, float uiNits) {
-        try (MemoryStack stack = MemoryStack.stackPush(); RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "sdr present")) {
+        try (MemoryStack stack = MemoryStack.stackPush(); RtDebugLabels.Scope ignored = RtDebugLabels.scope(RtContext.currentOrNull(), cmd, "sdr present")) {
             VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
             VK10.vkCmdBindDescriptorSets(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, stack.longs(descriptorSet), null);
             ByteBuffer push = stack.malloc(PUSH_BYTES);
@@ -151,7 +167,6 @@ public final class RtSdrPresentPipeline {
         if (destroyed) {
             return;
         }
-        VkDevice vk = ctx.vk();
         VK10.vkDestroyPipeline(vk, pipeline, null);
         VK10.vkDestroyPipelineLayout(vk, pipelineLayout, null);
         VK10.vkDestroyDescriptorPool(vk, descriptorPool, null);

@@ -14,6 +14,7 @@ import dev.comfyfluffy.caustica.rt.RtComposite;
 import dev.comfyfluffy.caustica.rt.RtDeviceBringup;
 import dev.comfyfluffy.caustica.rt.RtFramePresenter;
 import dev.comfyfluffy.caustica.rt.RtHdr;
+import dev.comfyfluffy.caustica.rt.RtPqPresenter;
 import dev.comfyfluffy.caustica.rt.RtReflex;
 import it.unimi.dsi.fastutil.longs.LongList;
 import org.lwjgl.system.MemoryStack;
@@ -114,6 +115,12 @@ public abstract class VulkanGpuSurfaceMixin {
 	@Unique
 	private int caustica$metadataPeakNits = -1;
 
+	@Unique
+	private boolean caustica$pqForcedFallback;
+
+	@Unique
+	private RtPqPresenter caustica$pqPresenter;
+
 	@Inject(method = "<init>(Lcom/mojang/renderpearl/backend/vulkan/VulkanDevice;J)V", at = @At("TAIL"))
 	private void caustica$logHdrCapabilities(VulkanDevice device, long windowHandle, CallbackInfo ci) {
 		try {
@@ -123,20 +130,47 @@ public abstract class VulkanGpuSurfaceMixin {
 		}
 	}
 
-	/** Discover PQ capability during construction and select PQ only when HDR starts enabled. */
+	/** Discover PQ capability during construction and select PQ only when HDR and RT are both active. */
 	@Inject(method = "pickSwapchainSurfaceFormat", at = @At("HEAD"), cancellable = true)
 	private void caustica$pickPqFormat(VkSurfaceFormatKHR.Buffer formats, CallbackInfoReturnable<VkSurfaceFormatKHR> cir) {
 		VkSurfaceFormatKHR pq = caustica$findPq(formats);
 		CausticaConfig.Rt.Hdr.setSwapchainPqAvailable(pq != null);
 		this.caustica$colorSpace = 0;
+		this.caustica$pqForcedFallback = false;
 		CausticaConfig.Rt.Hdr.setSwapchainPqActive(false);
-		if (CausticaConfig.Rt.Hdr.ENABLED.value() && pq != null) {
+		CausticaConfig.Rt.Hdr.setSwapchainPqForcedFallback(false);
+		if (caustica$pqWanted() && pq != null) {
 			this.caustica$colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
-			CausticaConfig.Rt.Hdr.setSwapchainPqActive(true);
 			CausticaMod.LOGGER.info("HDR: surface supports PQ (format={}, colorSpace=HDR10_ST2084); "
 					+ "creating the initial swapchain in PQ", pq.format());
 			cir.setReturnValue(pq);
 		}
+	}
+
+	/** Clear swapchain-scoped state before surface teardown destroys the underlying swapchain. */
+	@Inject(method = "close", at = @At("HEAD"))
+	private void caustica$invalidateSwapchainStateOnClose(CallbackInfo ci) {
+		caustica$invalidateSwapchainState();
+		caustica$releasePqPresenter();
+	}
+
+	@Unique
+	private void caustica$releasePqPresenter() {
+		if (this.caustica$pqPresenter != null) {
+			this.caustica$pqPresenter.close();
+			this.caustica$pqPresenter = null;
+		}
+	}
+
+	@Unique
+	private void caustica$invalidateSwapchainState() {
+		RtReflex.INSTANCE.invalidateSwapchain();
+		RtFramePresenter.INSTANCE.invalidateSwapchain();
+		this.caustica$metadataSwapchain = 0L;
+		this.caustica$metadataPeakNits = -1;
+		this.caustica$pqForcedFallback = false;
+		CausticaConfig.Rt.Hdr.setSwapchainPqActive(false);
+		CausticaConfig.Rt.Hdr.setSwapchainPqForcedFallback(false);
 	}
 
 	/**
@@ -147,6 +181,8 @@ public abstract class VulkanGpuSurfaceMixin {
 	 */
 	@Inject(method = "configure", at = @At("HEAD"))
 	private void caustica$refreshFormatForConfigure(GpuSurface.Configuration config, CallbackInfo ci) {
+		// Invalidate before configure() destroys or replaces the existing swapchain handle.
+		caustica$invalidateSwapchainState();
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			IntBuffer count = stack.callocInt(1);
 			int countResult = KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR(
@@ -154,14 +190,18 @@ public abstract class VulkanGpuSurfaceMixin {
 			if (countResult != VK10.VK_SUCCESS || count.get(0) <= 0) {
 				CausticaMod.LOGGER.warn("HDR: failed to enumerate swapchain formats during recreation: {}",
 						countResult);
+				this.caustica$pqForcedFallback =
+						this.caustica$colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT && !caustica$pqWanted();
 				return;
 			}
 			VkSurfaceFormatKHR.Buffer formats = VkSurfaceFormatKHR.calloc(count.get(0), stack);
 			int formatsResult = KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR(
 					this.device.vkDevice().getPhysicalDevice(), this.surface, count, formats);
-			if (formatsResult != VK10.VK_SUCCESS) {
+			if ((formatsResult != VK10.VK_SUCCESS && formatsResult != VK10.VK_INCOMPLETE) || count.get(0) <= 0) {
 				CausticaMod.LOGGER.warn("HDR: failed to read swapchain formats during recreation: {}",
 						formatsResult);
+				this.caustica$pqForcedFallback =
+						this.caustica$colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT && !caustica$pqWanted();
 				return;
 			}
 			formats.limit(Math.min(formats.capacity(), count.get(0)));
@@ -169,12 +209,13 @@ public abstract class VulkanGpuSurfaceMixin {
 			VkSurfaceFormatKHR pq = caustica$findPq(formats);
 			VkSurfaceFormatKHR sdr = caustica$findSdr(formats);
 			CausticaConfig.Rt.Hdr.setSwapchainPqAvailable(pq != null);
-			boolean usePq = CausticaConfig.Rt.Hdr.ENABLED.value() && pq != null;
+			boolean usePq = caustica$pqWanted() && pq != null;
 			if (!usePq && sdr == null && pq != null) {
 				// Extremely unusual, but safer than destroying the only viable presentation path.
 				CausticaMod.LOGGER.warn("HDR: surface exposes PQ but no compatible native-SDR format; "
 						+ "keeping the PQ swapchain and embedding SDR content");
 				usePq = true;
+				this.caustica$pqForcedFallback = true;
 			}
 			if (usePq) {
 				this.swapchainImageFormat = pq.format();
@@ -182,12 +223,13 @@ public abstract class VulkanGpuSurfaceMixin {
 			} else {
 				if (sdr == null) {
 					CausticaMod.LOGGER.warn("HDR: surface exposes no compatible SDR or PQ format during recreation");
+					this.caustica$pqForcedFallback =
+							this.caustica$colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT && !caustica$pqWanted();
 					return;
 				}
 				this.swapchainImageFormat = sdr.format();
 				this.caustica$colorSpace = 0;
 			}
-			CausticaConfig.Rt.Hdr.setSwapchainPqActive(usePq);
 			CausticaMod.LOGGER.info("HDR: recreating swapchain as {} (format={}, colorSpace={})",
 					usePq ? "PQ" : "native SDR", this.swapchainImageFormat,
 					usePq ? "HDR10_ST2084" : "SRGB_NONLINEAR");
@@ -195,8 +237,16 @@ public abstract class VulkanGpuSurfaceMixin {
 	}
 
 	@Unique
+	private static boolean caustica$pqWanted() {
+		return CausticaConfig.Rt.Hdr.ENABLED.value()
+				&& RtComposite.enabled()
+				&& RtDeviceBringup.isRtReady()
+				&& !RtComposite.INSTANCE.hasFailed();
+	}
+
+	@Unique
 	private static VkSurfaceFormatKHR caustica$findPq(VkSurfaceFormatKHR.Buffer formats) {
-		for (int i = 0; i < formats.capacity(); i++) {
+		for (int i = 0; i < formats.limit(); i++) {
 			VkSurfaceFormatKHR f = formats.get(i);
 			if (f.colorSpace() == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
 				return f;
@@ -207,7 +257,7 @@ public abstract class VulkanGpuSurfaceMixin {
 
 	@Unique
 	private static VkSurfaceFormatKHR caustica$findSdr(VkSurfaceFormatKHR.Buffer formats) {
-		for (int i = 0; i < formats.capacity(); i++) {
+		for (int i = 0; i < formats.limit(); i++) {
 			VkSurfaceFormatKHR f = formats.get(i);
 			if (f.colorSpace() == 0 && (f.format() == 37 || f.format() == 44)) {
 				return f;
@@ -227,13 +277,14 @@ public abstract class VulkanGpuSurfaceMixin {
 
 	/**
 	 * Reserve enough swapchain images for the FG batch within surface limits. Chain Reflex latency state
-	 * into pNext without disturbing any existing extension chain; Vulkan consumes this stack data in-call.
+	 * into pNext without disturbing any existing extension chain; restore pNext before leaving the stack scope.
 	 */
 	@Redirect(method = "configure",
 			at = @At(value = "INVOKE",
 					target = "Lorg/lwjgl/vulkan/KHRSwapchain;vkCreateSwapchainKHR(Lorg/lwjgl/vulkan/VkDevice;Lorg/lwjgl/vulkan/VkSwapchainCreateInfoKHR;Lorg/lwjgl/vulkan/VkAllocationCallbacks;Ljava/nio/LongBuffer;)I"))
 	private int caustica$createSwapchainWithReflex(VkDevice device, VkSwapchainCreateInfoKHR pCreateInfo,
 			VkAllocationCallbacks pAllocator, LongBuffer pSwapchain) {
+		long origNext = pCreateInfo.pNext();
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VkSurfaceCapabilitiesKHR caps = VkSurfaceCapabilitiesKHR.calloc(stack);
 			int result = KHRSurface.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device.getPhysicalDevice(),
@@ -251,22 +302,26 @@ public abstract class VulkanGpuSurfaceMixin {
 			}
 			if (RtDeviceBringup.reflexEnabled()) {
 				VkSwapchainLatencyCreateInfoNV latency = VkSwapchainLatencyCreateInfoNV.calloc(stack).sType$Default();
-				latency.pNext(pCreateInfo.pNext());
+				latency.pNext(origNext);
 				latency.latencyModeEnable(true);
 				pCreateInfo.pNext(latency.address());
 			}
 			return KHRSwapchain.vkCreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+		} finally {
+			pCreateInfo.pNext(origNext);
 		}
 	}
 
 	/**
-	 * Reapply the Reflex sleep-mode config for the configured swapchain. The configuration
-	 * is scoped to a specific swapchain object, so it must be re-called whenever {@code configure()} builds a
-	 * new one (e.g. resize) — {@link RtReflex#applySleepMode} is idempotent (no-op if unchanged), so calling
-	 * it unconditionally here is cheap. No-op when Reflex isn't enabled + device-supported.
+	 * Publish active PQ swapchain state and reapply per-swapchain HDR metadata, FG image limits, and
+	 * Reflex sleep-mode configuration once {@code configure()} has successfully created the swapchain.
 	 */
 	@Inject(method = "configure", at = @At("TAIL"))
 	private void caustica$applySwapchainExtensionState(GpuSurface.Configuration config, CallbackInfo ci) {
+		boolean pqActive = this.swapchain != 0L && this.caustica$colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+		if (!pqActive) caustica$releasePqPresenter();
+		CausticaConfig.Rt.Hdr.setSwapchainPqActive(pqActive);
+		CausticaConfig.Rt.Hdr.setSwapchainPqForcedFallback(pqActive && this.caustica$pqForcedFallback);
 		caustica$applyHdrMetadataIfNeeded();
 		RtDlssFg.INSTANCE.setSwapchainFrameLimit(this.swapchainImages.size(), caustica$fgSurfaceMinimumImages);
 		if (RtDeviceBringup.reflexEnabled()) {
@@ -286,7 +341,7 @@ public abstract class VulkanGpuSurfaceMixin {
 
 	/**
 	 * Emit PRESENT_START/END markers around the real frame's present and, when
-	 * {@code VK_KHR_present_id} is enabled) chaining a {@code VkPresentIdKHR} onto it so the marker's
+	 * {@code VK_KHR_present_id} is enabled, chain a {@code VkPresentIdKHR} onto it so the marker's
 	 * {@code presentID} correlates with this exact present call. The FG-generated extra presents
 	 * ({@link RtFramePresenter}) are deliberately NOT marked/present-id'd — Reflex paces/measures the real
 	 * frame only. No-op passthrough unless Reflex has successfully applied sleep mode for this swapchain.
@@ -300,22 +355,21 @@ public abstract class VulkanGpuSurfaceMixin {
 			return KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
 		}
 		VkDevice vkDevice = this.device.vkDevice();
-		// Own counter (not currentSimFrameId()): Minecraft can present outside the normal tick loop (e.g.
-		// Minecraft.setScreenAndShow's synchronous redraw when opening a world), so presentID must advance on
-		// every actual vkQueuePresentKHR call, not just once per sleep()/runTick — otherwise a stale, already-
-		// used id gets resent and VUID-VkPresentIdKHR-presentIds-04999 fires.
-		long presentId = RtReflex.INSTANCE.advancePresentId();
+		long presentId = RtReflex.INSTANCE.consumePresentId();
 		RtReflex.INSTANCE.marker(vkDevice, this.swapchain, RtReflex.MARKER_RENDERSUBMIT_END, presentId);
 		RtReflex.INSTANCE.marker(vkDevice, this.swapchain, RtReflex.MARKER_PRESENT_START, presentId);
 		int result;
 		if (RtDeviceBringup.presentIdEnabled()) {
+			long origNext = presentInfo.pNext();
 			try (MemoryStack stack = MemoryStack.stackPush()) {
 				VkPresentIdKHR vkPresentId = VkPresentIdKHR.calloc(stack).sType$Default()
-						.pNext(presentInfo.pNext())
+						.pNext(origNext)
 						.swapchainCount(1)
 						.pPresentIds(stack.longs(presentId));
 				presentInfo.pNext(vkPresentId.address());
 				result = KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
+			} finally {
+				presentInfo.pNext(origNext);
 			}
 		} else {
 			result = KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
@@ -338,30 +392,28 @@ public abstract class VulkanGpuSurfaceMixin {
 		// The mastering peak is a live option and selects a different baked ACES output LUT without forcing
 		// swapchain recreation. Refresh the metadata once when that selected LUT changes.
 		caustica$applyHdrMetadataIfNeeded();
-		if (this.currentImageIndex < 0) {
-			return;
-		}
+		if (this.currentImageIndex < 0) return;
 		RtComposite rt = RtComposite.INSTANCE;
+		RtHdr.PresentPath path = rt.presentPath();
+		if (path == RtHdr.PresentPath.NATIVE_SDR) return;
+		VulkanCommandEncoder enc = (VulkanCommandEncoder) commandEncoder;
 		long swapchainImage = this.swapchainImages.getLong(this.currentImageIndex);
 		long acquireSem = this.acquireSemaphores[this.currentAcquireSemaphore];
 		long presentSem = this.presentSemaphores[this.currentImageIndex];
-		if (rt.isHdrPresentActive()) {
-			VulkanCommandEncoder enc = (VulkanCommandEncoder) commandEncoder;
-			rt.presentHdr(enc, swapchainImage, this.swapchainWidth, this.swapchainHeight, acquireSem, presentSem);
+		if (path == RtHdr.PresentPath.HDR_WORLD && rt.presentHdr(enc, swapchainImage, this.swapchainWidth,
+				this.swapchainHeight, acquireSem, presentSem)) {
 			caustica$presentGeneratedFramesHdr(enc, rt);
 			ci.cancel();
 			return;
 		}
-		// Non-RT frame (menu, title panorama, loading screen) on a PQ swapchain: vanilla's raw SDR blit would
-		// misdisplay (SDR bytes reinterpreted as PQ codes). Convert sRGB -> PQ at paper white instead. Falls
-		// through to vanilla SDR if conversion resources aren't ready or the source view is not a Vulkan view.
-		if (rt.isPqSdrPresentActive()) {
-			long sdrView = caustica$vkImageView(textureView);
-			if (sdrView != 0L && rt.presentSdrToPq((VulkanCommandEncoder) commandEncoder, swapchainImage,
-					this.swapchainWidth, this.swapchainHeight, sdrView, acquireSem, presentSem)) {
-				ci.cancel();
-			}
+		long sdrView = caustica$vkImageView(textureView);
+		if (sdrView == 0L) return;
+		if (this.caustica$pqPresenter == null) {
+			this.caustica$pqPresenter = new RtPqPresenter(this.device);
 		}
+		this.caustica$pqPresenter.presentSdr(enc, swapchainImage, this.swapchainWidth, this.swapchainHeight,
+				sdrView, acquireSem, presentSem);
+		ci.cancel();
 	}
 
 	@Unique
@@ -423,13 +475,15 @@ public abstract class VulkanGpuSurfaceMixin {
 		}
 		long hdrView = rt.hdrBackbufferView();
 		long hdrImage = rt.hdrBackbufferImage();
-		if (hdrImage == 0L) {
+		int hdrW = rt.hdrBackbufferWidth();
+		int hdrH = rt.hdrBackbufferHeight();
+		if (hdrImage == 0L || hdrW <= 0 || hdrH <= 0) {
 			return;
 		}
 		int generatedCount = dev.comfyfluffy.caustica.rt.pipeline.RtDlssFg.INSTANCE.effectiveMultiFrameCount();
 		RtFramePresenter.INSTANCE.prepareExtraFrames(enc, this.device, this.swapchain, this.swapchainImages,
 				this.presentSemaphores, this.swapchainWidth, this.swapchainHeight,
-				hdrView, hdrImage, this.swapchainWidth, this.swapchainHeight, generatedCount, true);
+				hdrView, hdrImage, hdrW, hdrH, generatedCount, true);
 	}
 
 	// Present the FG-generated frame(s) acquired/recorded at blitFromTexture TAIL — at present() HEAD, after
