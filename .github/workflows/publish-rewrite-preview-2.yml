@@ -1,0 +1,98 @@
+name: Publish Caustica rewrite.2 preview
+
+on:
+  push:
+    branches: [caustica/publish-rewrite-preview-2]
+    paths: [.github/workflows/publish-rewrite-preview-2.yml]
+
+concurrency:
+  group: caustica-release-0.1.1-neoforge.12-rewrite.2
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TARGET: 7e5245f938267a65db0f859e446e40a531d24ec1
+  VERSION: 0.1.1-neoforge.12-rewrite.2
+  TAG: v0.1.1-neoforge.12-rewrite.2
+
+jobs:
+  package:
+    if: github.repository == 'baizhizzl/caustica-neoforge' && github.ref == 'refs/heads/caustica/publish-rewrite-preview-2'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.TARGET }}
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install verified shader tools
+        shell: bash
+        run: |
+          slang=slang-2026.19-linux-x86_64.tar.gz
+          vulkan=vulkansdk-linux-x86_64-1.4.350.0.tar.xz
+          curl --fail --location --retry 3 "https://github.com/shader-slang/slang/releases/download/v2026.19/$slang" --output "$RUNNER_TEMP/$slang"
+          curl --fail --location --retry 3 "https://sdk.lunarg.com/sdk/download/1.4.350.0/linux/$vulkan" --output "$RUNNER_TEMP/$vulkan"
+          echo "bd6cfc47b7353b2cffa36a866b1584749f76f4b2dbebf6dda26bc3fb40dc3c0e  $RUNNER_TEMP/$slang" | sha256sum -c -
+          echo "b65f068ab36263559da49d7cacd7e7b9df23824ca8b68ccc522a2b06f5725df2  $RUNNER_TEMP/$vulkan" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/preview-slang" "$RUNNER_TEMP/preview-vulkan"
+          tar -xzf "$RUNNER_TEMP/$slang" -C "$RUNNER_TEMP/preview-slang"
+          tar -xf "$RUNNER_TEMP/$vulkan" -C "$RUNNER_TEMP/preview-vulkan"
+          printf '%s\n' "$RUNNER_TEMP/preview-vulkan/1.4.350.0/x86_64/bin" "$RUNNER_TEMP/preview-slang/bin" >> "$GITHUB_PATH"
+          echo "CAUSTICA_SLANGC=$RUNNER_TEMP/preview-slang/bin/slangc" >> "$GITHUB_ENV"
+      - name: Build and test the exact main commit
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          python3 core-tests/verify_shader_transport.py
+          python3 core-tests/verify_gui_blend.py
+          bash ./gradlew build --console=plain "-Pmod_version=$VERSION" -PcausticaShaderDebug=false
+          jar="caustica-neoforge-$VERSION.jar"
+          mkdir preview-artifacts
+          cp "build/libs/$jar" preview-artifacts/
+          cd preview-artifacts
+          unzip -tq "$jar"
+          unzip -p "$jar" META-INF/neoforge.mods.toml | grep -Fx "version=\"$VERSION\""
+          sha256sum "$jar" > SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rewrite-preview-2
+          path: preview-artifacts/
+          if-no-files-found: error
+
+  publish:
+    if: github.repository == 'baizhizzl/caustica-neoforge' && github.ref == 'refs/heads/caustica/publish-rewrite-preview-2'
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: rewrite-preview-2
+          path: dist
+      - name: Publish the preview, not Latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo=baizhizzl/caustica-neoforge
+          test "$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)" = "$TARGET"
+          test "$(gh api "repos/$repo/git/matching-refs/tags/$TAG" --jq length)" = 0
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          cat > "$RUNNER_TEMP/preview-notes.md" <<'NOTES'
+          ## Caustica NeoForge rewrite.2（实验预发布）
+          - 修复区块构建队列上限与回收预算、自动曝光 GPU 到 CPU 同步和帧生成异常后的交换链回收。
+          - 修复 EXR 跨世界读回、HDR 资源换代、Gamma 黑位、水面相位和大分辨率测光采样。
+          - 目标：Minecraft 26.3、NeoForge 26.3.0.39-beta、JDK 25。建议用独立实例和存档副本试装，不要与旧版同时加载。
+          - 该版本尚未完成 Vulkan 光追 GPU 的实机验收，不是稳定版。下载 JAR 后可用 SHA256SUMS.txt 核对。
+          NOTES
+          gh release create "$TAG" "dist/caustica-neoforge-$VERSION.jar" dist/SHA256SUMS.txt \
+            --repo "$repo" --target "$TARGET" --prerelease --latest=false \
+            --title "Caustica NeoForge $VERSION (Preview)" --notes-file "$RUNNER_TEMP/preview-notes.md"
